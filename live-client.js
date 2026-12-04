@@ -129,6 +129,8 @@ export class GeminiLiveClient {
       apiKey,
       mode = 'single',
       targetLanguageCode,
+      sourceLanguageName,
+      targetLanguageName,
       leftLangName,
       rightLangName,
       leftLangCode,
@@ -212,6 +214,8 @@ export class GeminiLiveClient {
         const setupPayload = this._buildSetupPayload({
           mode,
           targetLanguageCode,
+          sourceLanguageName,
+          targetLanguageName,
           leftLangName,
           rightLangName,
           leftLangCode,
@@ -271,6 +275,8 @@ export class GeminiLiveClient {
   _buildSetupPayload({
     mode,
     targetLanguageCode,
+    sourceLanguageName,
+    targetLanguageName,
     leftLangName,
     rightLangName,
     leftLangCode,
@@ -293,6 +299,20 @@ export class GeminiLiveClient {
         targetLanguageCode,
         echoTargetLanguage: false,
       };
+      // ボタンで選んだ側の言語を話すことをモデルへ明示し、自動判定を寄せる。
+      // ネイティブ発音では差が出ないが、訛りのある発話での誤判定を減らす狙い
+      // （2026-12-04 プローブ: 言語コード付きで判定結果が返ることも確認）。
+      if (sourceLanguageName && targetLanguageName) {
+        setup.systemInstruction = {
+          parts: [
+            {
+              text:
+                `The speaker is speaking ${sourceLanguageName}. ` +
+                `Translate everything they say into ${targetLanguageName}.`,
+            },
+          ],
+        };
+      }
     } else {
       // 未検証: gemini-4-live-translate が 1セッション双方向自動判定を
       // systemInstruction 経由で許容するかは実API検証が必要。
@@ -340,13 +360,18 @@ export class GeminiLiveClient {
     // 入力音声の文字起こし（原文）
     const inputTr = sc.inputTranscription || sc.input_transcription;
     if (inputTr && typeof inputTr.text === 'string' && inputTr.text.length > 0) {
-      this.callbacks.onInputTranscript(inputTr.text);
+      // languageCode はサーバー側の言語判定結果（例: "vi"）。話者判定に使える
+      this.callbacks.onInputTranscript(inputTr.text, {
+        languageCode: inputTr.languageCode || inputTr.language_code || null,
+      });
     }
 
     // 出力音声の文字起こし（訳文）
     const outputTr = sc.outputTranscription || sc.output_transcription;
     if (outputTr && typeof outputTr.text === 'string' && outputTr.text.length > 0) {
-      this.callbacks.onOutputTranscript(outputTr.text);
+      this.callbacks.onOutputTranscript(outputTr.text, {
+        languageCode: outputTr.languageCode || outputTr.language_code || null,
+      });
     }
 
     // モデル出力（翻訳音声PCMチャンク・およびテキストフォールバック）

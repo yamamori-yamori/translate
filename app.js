@@ -406,6 +406,8 @@ async function startPushToTalk(side) {
         apiKey: state.apiKey,
         mode: 'single',
         targetLanguageCode: targetLang,
+        sourceLanguageName: findLanguage(sourceLang).nativeName,
+        targetLanguageName: findLanguage(targetLang).nativeName,
         forceNew: true,
       })
       .catch((err) => {
@@ -649,9 +651,32 @@ function ensureActiveTurnForAuto() {
   }
 }
 
-function handleInputTranscript(textChunk) {
+function handleInputTranscript(textChunk, { languageCode = null } = {}) {
   noteServerActivity();
   ensureActiveTurnForAuto();
+  const turn = state.currentTurn;
+
+  // サーバーが言語判定（languageCode）を返してきたら最優先で使う
+  if (languageCode && !turn.detectedLang) {
+    const detected = String(languageCode).split('-')[0];
+    turn.detectedLang = detected;
+    if (turn.speakerGuessed) {
+      // 自動モード: 判定された言語の側を話者として確定する（文字種推測より確実）
+      const leftPrimary = String(state.leftLang).split('-')[0];
+      const rightPrimary = String(state.rightLang).split('-')[0];
+      if (detected === leftPrimary || detected === rightPrimary) {
+        const side = detected === leftPrimary ? 'left' : 'right';
+        turn.speaker = side;
+        turn.sourceLang = side === 'left' ? state.leftLang : state.rightLang;
+        turn.targetLang = side === 'left' ? state.rightLang : state.leftLang;
+        turn.speakerGuessed = false;
+      }
+    } else if (detected !== String(turn.sourceLang).split('-')[0]) {
+      // 手動ボタン: 押した側は変えず、判定が食い違ったことだけ記録（確定時に知らせる）
+      turn.detectedMismatch = detected;
+    }
+  }
+
   state.currentTurn.sourceText += textChunk;
 
   // 自動モード時は原文の文字種から話者側を判定して反映
@@ -843,6 +868,15 @@ function finalizeCurrentTurnIfNeeded() {
     hasAudio,
     timestamp: turn.timestamp,
   });
+
+  if (turn.detectedMismatch) {
+    const expectedName = findLanguage(turn.sourceLang).jaName;
+    const detectedName = findLanguage(turn.detectedMismatch).jaName;
+    showAlert(
+      `${expectedName}のボタンで話しましたが、${detectedName}として認識されました。` +
+        '発音によっては自動判定が外れることがあります。'
+    );
+  }
 
   if (state.history.length > MAX_TEXT_HISTORY) {
     state.history = state.history.slice(-MAX_TEXT_HISTORY);
