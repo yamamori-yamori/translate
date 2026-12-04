@@ -8,15 +8,15 @@
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204s';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204t';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
   guessLanguageSide,
-} from './languages.js?v=20261204s';
-import { GeminiLiveClient } from './live-client.js?v=20261204s';
+} from './languages.js?v=20261204t';
+import { GeminiLiveClient } from './live-client.js?v=20261204t';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -201,9 +201,9 @@ function init() {
   bindEvents();
   checkOrientationBanner();
   if (el.debugRev) {
-    el.debugRev.textContent = 'rev 20261204s';
+    el.debugRev.textContent = 'rev 20261204t';
   }
-  logDebug('アプリ起動 v20261204s');
+  logDebug('アプリ起動 v20261204t');
   refreshDeviceVoices();
   try {
     if (window.speechSynthesis) {
@@ -1070,7 +1070,10 @@ async function synthesizeOnce(model, text) {
   );
 }
 
-async function synthesizeSpeechWithGemini(text, { failFastOn429 = false } = {}) {
+async function synthesizeSpeechWithGemini(
+  text,
+  { failFastOn429 = false, attemptsPerModel = 2 } = {}
+) {
   // 短いベトナム語フレーズ（「Cảm ơn bạn」等）は flash-preview-tts が
   // 「テキストを生成しようとした」という 400 で落ちる（2026-12-04 実測）。
   // pro-preview-tts は同じ文でも成功するため、pro を主、flash を予備にする。
@@ -1083,7 +1086,7 @@ async function synthesizeSpeechWithGemini(text, { failFastOn429 = false } = {}) 
   let lastError = null;
   let totalAttempts = 0;
   for (const model of models) {
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
+    for (let attempt = 1; attempt <= attemptsPerModel; attempt += 1) {
       if (totalAttempts > 0 && lastError) {
         if (lastError.status === 429) {
           if (failFastOn429) {
@@ -1119,19 +1122,29 @@ async function synthesizeSpeechWithGemini(text, { failFastOn429 = false } = {}) 
 // 取れたら吹き出しの 🔊 を Gemini の声で再生できるように差し替える。
 // 裏なので 429 の待ち時間はそのまま待ってよい。
 async function fetchGeminiVoiceInBackground(turn) {
-  try {
-    const bytes = await synthesizeSpeechWithGemini(turn.targetText);
-    turn.audioChunks.length = 0;
-    turn.audioChunks.push(bytes);
-    // 履歴の吹き出しは state.audioBuffers 側を見るため、こちらにも入れる
-    // （これを忘れると裏で取れた音声が 🔊 ボタンに届かない）
-    state.audioBuffers.set(turn.id, bytes);
-    pruneAudioBuffers();
-    logDebug(`裏取得 TTS 差し替え OK (${bytes.length} bytes)`);
-    renderHistory();
-  } catch (_err) {
-    logDebug('裏取得 TTS 失敗（🔊は端末音声なし）');
+  // 短い文は TTS が「音声なし」を確率で返すため（実測で1回あたり
+  // 3〜7割失敗）、裏では試行回数を増やして粘る。
+  for (let round = 1; round <= 2; round += 1) {
+    try {
+      const bytes = await synthesizeSpeechWithGemini(turn.targetText, {
+        attemptsPerModel: 3,
+      });
+      turn.audioChunks.length = 0;
+      turn.audioChunks.push(bytes);
+      // 履歴の吹き出しは state.audioBuffers 側を見るため、こちらにも入れる
+      // （これを忘れると裏で取れた音声が 🔊 ボタンに届かない）
+      state.audioBuffers.set(turn.id, bytes);
+      pruneAudioBuffers();
+      logDebug(`裏取得 TTS 差し替え OK (${bytes.length} bytes)`);
+      renderHistory();
+      return;
+    } catch (_err) {
+      if (round < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 4000));
+      }
+    }
   }
+  logDebug('裏取得 TTS 失敗（🔊は端末音声なし）');
 }
 
 // 端末内蔵TTSへのフォールバック（Gemini TTS が全滅した時でも声だけは出す）
