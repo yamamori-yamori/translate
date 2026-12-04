@@ -8,15 +8,15 @@
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204d';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204e';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
   guessLanguageSide,
-} from './languages.js?v=20261204d';
-import { GeminiLiveClient } from './live-client.js?v=20261204d';
+} from './languages.js?v=20261204e';
+import { GeminiLiveClient } from './live-client.js?v=20261204e';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -186,7 +186,21 @@ function init() {
   syncSettingsForm();
   bindEvents();
   checkOrientationBanner();
-  logDebug('アプリ起動 v20261204d');
+  logDebug('アプリ起動 v20261204e');
+
+  // マイク許可が既に下りている端末では、開いた時点で初期化を済ませておく
+  // （初回の録音が初期化待ちで消えるのを防ぐ）
+  if (navigator.permissions && navigator.permissions.query) {
+    navigator.permissions
+      .query({ name: 'microphone' })
+      .then((perm) => {
+        if (perm.state === 'granted') {
+          logDebug('マイク許可済みのため自動で初期化');
+          audio.startCapture().catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }
 
   // 初回起動時（APIキー未保存）は設定モーダルを表示
   if (!state.apiKey) {
@@ -438,7 +452,7 @@ async function startPushToTalk(side) {
     // マイク録音を開始（初期化済みなら即座に返る）。
     // 録音した音声はボタンを離した時点で Gemini に送って文字起こしする。
     // 開始が固まったまま「接続中」で止まらないよう、5秒で見切って知らせる。
-    await Promise.race([
+    state.startCapturePromise = Promise.race([
       audio.startCapture(),
       new Promise((_, reject) =>
         setTimeout(
@@ -452,6 +466,7 @@ async function startPushToTalk(side) {
         )
       ),
     ]);
+    await state.startCapturePromise;
     logDebug('録音開始 OK');
     setStatus('recording');
     requestWakeLock().catch(() => {});
@@ -463,7 +478,7 @@ async function startPushToTalk(side) {
   }
 }
 
-function stopPushToTalk(side, { abort = false } = {}) {
+async function stopPushToTalk(side, { abort = false } = {}) {
   if (state.pttSide !== side) return;
   state.pttSide = null;
   updatePttUi(side, false);
@@ -477,6 +492,17 @@ function stopPushToTalk(side, { abort = false } = {}) {
     }
     renderHistory();
     return;
+  }
+
+  // 初回などマイク初期化が終わる前に離した場合、初期化の完了を待ってから
+  // 録音データを見る（待たないと「最初の録音」が無言で捨てられてしまう）
+  if (state.startCapturePromise) {
+    try {
+      await state.startCapturePromise;
+    } catch (_err) {
+      // 開始エラー時は下の「データなし」判定に落ちる
+    }
+    state.startCapturePromise = null;
   }
 
   if (!turn) {
@@ -779,6 +805,11 @@ function pcmToWavBlob(pcmBytes, sampleRate) {
   return new Blob([pcmToWavBytes(pcmBytes, sampleRate)], { type: 'audio/wav' });
 }
 
+speechPlayer.addEventListener('playing', () => logDebug('再生 開始'));
+speechPlayer.addEventListener('error', () =>
+  logDebug(`再生 エラー: ${speechPlayer.error ? speechPlayer.error.message : '不明'}`)
+);
+
 function playSpeechPcm(pcmBytes, sampleRate = 24000) {
   const blob = pcmToWavBlob(pcmBytes, sampleRate);
   if (speechObjectUrl) {
@@ -786,7 +817,13 @@ function playSpeechPcm(pcmBytes, sampleRate = 24000) {
   }
   speechObjectUrl = URL.createObjectURL(blob);
   speechPlayer.src = speechObjectUrl;
-  return speechPlayer.play();
+  const playPromise = speechPlayer.play();
+  if (playPromise && typeof playPromise.then === 'function') {
+    playPromise
+      .then(() => logDebug('再生 play() 成功'))
+      .catch((err) => logDebug(`再生 play() 拒否: ${err.name || err}`));
+  }
+  return playPromise;
 }
 
 function stopSpeech() {
@@ -873,29 +910,39 @@ async function synthesizeSpeechWithGemini(text) {
   // 短いベトナム語フレーズ（「Cảm ơn bạn」等）は flash-preview-tts が
   // 「テキストを生成しようとした」という 400 で落ちる（2026-12-04 実測）。
   // pro-preview-tts は同じ文でも成功するため、pro を主、flash を予備にする。
+  // また pro でも初回が「音声なし（finishReason=OTHER）」で返ることがあり、
+  // リトライで成功する（実測）。そのため各モデル2回まで試す。
   const models = ['gemini-2.5-pro-preview-tts', 'gemini-2.5-flash-preview-tts'];
   let lastError = null;
   for (const model of models) {
-    try {
-      const data = await geminiGenerate(model, {
-        contents: [{ parts: [{ text }] }],
-        generationConfig: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } },
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const data = await geminiGenerate(model, {
+          contents: [{ parts: [{ text }] }],
+          generationConfig: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } },
+            },
           },
-        },
-      });
-      const parts = data?.candidates?.[0]?.content?.parts || [];
-      for (const part of parts) {
-        const inline = part.inlineData || part.inline_data;
-        if (inline && inline.data) {
-          return base64ToBytesLocal(inline.data);
+        });
+        const candidate = data?.candidates?.[0];
+        const parts = candidate?.content?.parts || [];
+        for (const part of parts) {
+          const inline = part.inlineData || part.inline_data;
+          if (inline && inline.data) {
+            const bytes = base64ToBytesLocal(inline.data);
+            logDebug(`TTS OK (${model} ${attempt}回目, ${bytes.length} bytes)`);
+            return bytes;
+          }
         }
+        throw new Error(
+          `音声なし (finishReason=${candidate?.finishReason || '不明'})`
+        );
+      } catch (err) {
+        lastError = err;
+        logDebug(`TTS 失敗 (${model} ${attempt}回目): ${err.message || err}`);
       }
-      throw new Error('読み上げ音声を取得できませんでした。');
-    } catch (err) {
-      lastError = err;
     }
   }
   throw lastError || new Error('読み上げ音声を取得できませんでした。');
