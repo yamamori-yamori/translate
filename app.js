@@ -8,15 +8,15 @@
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204d';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
   guessLanguageSide,
-} from './languages.js';
-import { GeminiLiveClient } from './live-client.js';
+} from './languages.js?v=20261204d';
+import { GeminiLiveClient } from './live-client.js?v=20261204d';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -79,6 +79,8 @@ const el = {
   autoModeState: document.getElementById('auto-mode-state'),
   micMeterFill: document.getElementById('mic-meter-fill'),
 
+  debugBtn: document.getElementById('debug-btn'),
+  debugLog: document.getElementById('debug-log'),
   clearHistoryBtn: document.getElementById('clear-history-btn'),
   settingsBtn: document.getElementById('settings-btn'),
   settingsModal: document.getElementById('settings-modal'),
@@ -134,10 +136,25 @@ const state = {
   needsReconnectOnTurnEnd: false,
 };
 
+// 動作ログ（🐛ボタンで表示。不調時の切り分け用）
+const debugLines = [];
+function logDebug(msg) {
+  const time = new Date().toLocaleTimeString('ja-JP', { hour12: false });
+  debugLines.push(`${time} ${msg}`);
+  if (debugLines.length > 14) {
+    debugLines.shift();
+  }
+  if (el.debugLog) {
+    el.debugLog.textContent = debugLines.join('\n');
+  }
+  console.log('[debug]', msg);
+}
+
 // オーディオ & Live API クライアント初期化
 const audio = new AudioEngine({
   onPcmChunk: handleMicPcmChunk,
   onPlaybackStateChange: handlePlaybackStateChange,
+  onDebug: logDebug,
 });
 
 const liveClient = new GeminiLiveClient({
@@ -169,6 +186,7 @@ function init() {
   syncSettingsForm();
   bindEvents();
   checkOrientationBanner();
+  logDebug('アプリ起動 v20261204d');
 
   // 初回起動時（APIキー未保存）は設定モーダルを表示
   if (!state.apiKey) {
@@ -273,6 +291,10 @@ function bindEvents() {
   }
 
   // 履歴消去・設定モーダル（自分側のみ）
+  el.debugBtn.addEventListener('click', () => {
+    el.debugLog.hidden = !el.debugLog.hidden;
+  });
+
   el.clearHistoryBtn.addEventListener('click', () => {
     if (state.history.length === 0 && !state.currentTurn) return;
     if (window.confirm('会話履歴をすべて消去しますか？')) {
@@ -373,6 +395,7 @@ function bindPttButton(buttonEl, side) {
 // Push-to-Talk（手動：最優先で方向確定）
 // ============================================================================
 async function startPushToTalk(side) {
+  logDebug(`▼ ${side} 押下`);
   if (!ensureApiKeyReady()) return;
 
   hideAlert();
@@ -429,9 +452,11 @@ async function startPushToTalk(side) {
         )
       ),
     ]);
+    logDebug('録音開始 OK');
     setStatus('recording');
     requestWakeLock().catch(() => {});
   } catch (err) {
+    logDebug(`録音開始 エラー: ${err.message || err}`);
     stopPushToTalk(side, { abort: true });
     setStatus('error');
     showAlert(err.message || 'マイクの起動に失敗しました。');
@@ -460,6 +485,8 @@ function stopPushToTalk(side, { abort = false } = {}) {
     return;
   }
 
+  logDebug(`離した: 録音データ ${turn.micBytes || 0} bytes`);
+
   // 録音が短すぎる（≒無音の）ターンは破棄する
   if (!turn.micChunks || turn.micBytes < 32000 * 0.4) {
     if (state.currentTurn === turn) {
@@ -485,8 +512,11 @@ async function processRecordedTurn(turn) {
     const pcm = concatUint8Arrays(turn.micChunks);
     turn.micChunks = [];
     turn.micBytes = 0;
+    logDebug(`文字起こし 送信 (${pcm.length} bytes)`);
     transcript = await transcribeAudioWithGemini(pcm, turn.sourceLang);
+    logDebug(`文字起こし OK: 「${transcript.slice(0, 30)}」`);
   } catch (err) {
+    logDebug(`文字起こし エラー: ${err.message || err}`);
     showAlert(err.message || '文字起こしに失敗しました。');
     setStatus('error');
     completeTurn(turn);
