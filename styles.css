@@ -861,3 +861,18 @@ body {
   flex: 1 1 0;
   width: auto;
 }
+
+.debug-log {
+  margin: 0;
+  padding: 6px 10px;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  background: #020617;
+  border-top: 1px solid var(--border);
+  max-height: 30dvh;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  flex-shrink: 0;
+}
