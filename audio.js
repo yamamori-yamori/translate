@@ -134,9 +134,14 @@ export class AudioEngine {
       }
       this.ctx = new AudioCtx();
     }
-    // iOS Safari ではマイク停止時などに 'interrupted' 状態にもなるため両方を対象にする
+    // iOS Safari ではマイク停止時などに 'interrupted' 状態にもなるため両方を対象にする。
+    // ただし resume() は他のオーディオセッションと競合すると永遠に解決しないことが
+    // あるため、1秒で見切って先へ進む（止まったまま「接続中」になるのを防ぐ）。
     if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') {
-      await this.ctx.resume();
+      await Promise.race([
+        this.ctx.resume(),
+        new Promise((resolve) => setTimeout(resolve, 1000)),
+      ]);
     }
     return this.ctx;
   }
@@ -159,8 +164,6 @@ export class AudioEngine {
   }
 
   async _initMicrophone() {
-    await this.unlock();
-
     if (this.mediaStream) {
       const activeTrack = this.mediaStream.getAudioTracks().find((t) => t.readyState === 'live');
       if (activeTrack) {
@@ -200,6 +203,10 @@ export class AudioEngine {
       }
       throw err;
     }
+
+    // AudioContext の用意はマイク取得の後に回す。
+    // resume() が競合で固まってもマイク取得自体は先に終わらせるため。
+    await this.unlock();
 
     this.sourceNode = this.ctx.createMediaStreamSource(this.mediaStream);
     this.zeroGainNode = this.ctx.createGain();
