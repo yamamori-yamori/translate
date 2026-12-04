@@ -422,22 +422,26 @@ async function startPushToTalk(side) {
   }
 }
 
-function stopPushToTalk(side, { abort = false } = {}) {
+async function stopPushToTalk(side, { abort = false } = {}) {
   if (state.pttSide !== side) return;
   state.pttSide = null;
   updatePttUi(side, false);
   updateMicMeter(0);
-  stopRecognition();
 
   const turn = state.currentTurn;
 
   if (abort) {
+    void stopRecognition();
     if (turn && state.currentTurn === turn) {
       state.currentTurn = null;
     }
     renderHistory();
     return;
   }
+
+  // iOS では確定テキストが stop() の後に非同期で届く。認識の終了を待ってから
+  // 原文を読まないと、話したのに「入力なし」として捨てられてしまう。
+  await stopRecognition();
 
   if (!turn) {
     setStatus('ready');
@@ -523,10 +527,16 @@ function startRecognition(sourceLang) {
   rec.onerror = (event) => {
     if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
       showAlert(
-        '音声認識が許可されていません。Safariの設定で、このサイトのマイクと音声認識を許可してください。'
+        '音声認識が許可されていません。iPhoneの設定で「音声入力」と音声認識を許可してください' +
+          '（設定 → 一般 → キーボード → 音声入力を有効化、もこのサイトのマイク許可を確認）。'
       );
+      return;
     }
-    // no-speech / aborted / audio-capture は静かに終わる（離した時に空ターンとして破棄される）
+    if (event.error === 'aborted' || event.error === 'no-speech') {
+      return;
+    }
+    // 原因切り分けのため、それ以外のエラーは名前を出して知らせる
+    showAlert(`音声認識が止まりました（${event.error}）。もう一度試してください。`);
   };
 
   rec.onend = () => {
@@ -538,6 +548,11 @@ function startRecognition(sourceLang) {
       } catch (_err) {
         // ignore
       }
+      return;
+    }
+    // 停止待ち（stopRecognition）があれば解く
+    if (state._recEndResolve) {
+      state._recEndResolve();
     }
   };
 
@@ -548,16 +563,31 @@ function startRecognition(sourceLang) {
   }
 }
 
+// 認識を止め、終了（onend）まで待つ Promise を返す。
+// iOS では確定テキストが stop() の後に非同期で届くため、呼び出し側は
+// この Promise を待ってから原文を読む必要がある（即読むと空になる）。
 function stopRecognition() {
   const rec = state.recognition;
   state.recognition = null;
-  if (rec) {
+  if (!rec) return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (state._recEndResolve === finish) {
+        state._recEndResolve = null;
+      }
+      resolve();
+    };
+    state._recEndResolve = finish;
+    setTimeout(finish, 1500);
     try {
       rec.stop();
     } catch (_err) {
-      // ignore
+      finish();
     }
-  }
+  });
 }
 
 function base64ToBytesLocal(base64) {
@@ -595,7 +625,9 @@ async function translateTextWithGemini(text, sourceLang, targetLang) {
     `no quotes, and no romaji/pinyin annotations.` +
     (context ? `\n\n${context}` : '') +
     `\n\nText to translate:\n${text}`;
-  const data = await geminiGenerate('gemini-2.5-flash', {
+  // gemini-2.5-flash は新規ユーザー向け提供終了で 404 になる（2026-12-04 実測）。
+  // 後継の gemini-3.5-flash を使用（同じ呼び出しで動作確認済み）。
+  const data = await geminiGenerate('gemini-3.5-flash', {
     contents: [{ parts: [{ text: prompt }] }],
     generationConfig: { temperature: 0.3 },
   });
