@@ -240,8 +240,10 @@ function syncSettingsForm() {
 // 発話が入らないことがある（自動ボタンはタップ式なので先に押すと初期化が済む、
 // という実機での回避策があった）。どのボタンでも、最初のタップで初期化を済ませる。
 function primeAudioOnce() {
-  audio.startCapture().catch(() => {
-    // 許可が得られない場合は何もしない（実際に使う時に改めてエラー表示される）
+  // マイクは端末の音声認識が使うため、ここでは再生用 AudioContext を起こすだけ。
+  // （以前の getUserMedia 先行起動は音声認識と競合するのでやめた）
+  audio.unlock().catch(() => {
+    // 失敗しても何もしない（実際に使う時に改めてエラー表示される）
   });
 }
 
@@ -267,7 +269,10 @@ function bindEvents() {
   bindPttButton(el.pttRight, 'right');
 
   // 自動話者判定モード ON/OFF
-  el.autoModeBtn.addEventListener('click', toggleAutoMode);
+  // 自動ボタンは廃止（端末STT方式では自動モードなし）。要素が無い前提でガード
+  if (el.autoModeBtn) {
+    el.autoModeBtn.addEventListener('click', toggleAutoMode);
+  }
 
   // 履歴消去・設定モーダル（自分側のみ）
   el.clearHistoryBtn.addEventListener('click', () => {
@@ -370,16 +375,11 @@ function bindPttButton(buttonEl, side) {
 async function startPushToTalk(side) {
   if (!ensureApiKeyReady()) return;
 
-  stopSilenceTail();
   hideAlert();
   clearIdleTimer();
-  cancelReconnectTimer();
 
   // 再生中なら即座に停止して話し始められるようにする
   audio.stopPlayback();
-
-  // もし直前の未完了ターンがあれば確定しておく
-  finalizeCurrentTurnIfNeeded();
 
   state.pttSide = side;
   state.vadSpeaking = false;
@@ -389,7 +389,9 @@ async function startPushToTalk(side) {
   const sourceLang = side === 'left' ? state.leftLang : state.rightLang;
 
   updatePttUi(side, true);
-  setStatus('recording');
+  // マイク初期化が終わるまでは「接続中」表示にする。押した瞬間はまだ
+  // マイクが生きておらず、その間の発話は入らないため、話し始めの合図を明確にする
+  setStatus('connecting');
 
   // 新規ターンを作成
   state.currentTurn = {
@@ -406,31 +408,13 @@ async function startPushToTalk(side) {
   renderHistory();
 
   try {
-    // ユーザー操作内で AudioContext をアンロックしマイク取得
-    await audio.startCapture();
+    // 再生用 AudioContext をユーザー操作内で起こす。
+    // マイクは端末の音声認識（SpeechRecognition）が使うため、
+    // こちらの getUserMedia キャプチャは起動しない（競合防止）。
+    await audio.unlock();
+    setStatus('recording');
     await requestWakeLock();
-
-    // 手動ボタンは対象言語が確定しているため `mode: 'single'` + `targetLanguageCode` で接続
-    // 接続確立までの冒頭音声は liveClient 内部バッファに保持され setupComplete 後に即送信される
-    liveClient
-      .connect({
-        apiKey: state.apiKey,
-        mode: 'single',
-        targetLanguageCode: targetLang,
-        sourceLanguageName: findLanguage(sourceLang).nativeName,
-        targetLanguageName: findLanguage(targetLang).nativeName,
-        // セッションは使い回して会話の流れをモデル側に残す（文脈対応）。
-        // 張り替えが必要になった場合（60秒休止・方向切替）は、
-        // 直前の履歴を contextText で渡して文脈を引き継ぐ。
-        contextText: buildContextText(),
-      })
-      .catch((err) => {
-        if (state.pttSide === side) {
-          stopPushToTalk(side, { abort: true });
-        }
-        setStatus('error');
-        showAlert(err.message || 'APIへの接続に失敗しました。');
-      });
+    startRecognition(sourceLang);
   } catch (err) {
     stopPushToTalk(side, { abort: true });
     setStatus('error');
@@ -443,29 +427,279 @@ function stopPushToTalk(side, { abort = false } = {}) {
   state.pttSide = null;
   updatePttUi(side, false);
   updateMicMeter(0);
+  stopRecognition();
+
+  const turn = state.currentTurn;
 
   if (abort) {
-    if (!state.autoMode) {
-      audio.stopCapture();
+    if (turn && state.currentTurn === turn) {
+      state.currentTurn = null;
     }
-    state.currentTurn = null;
     renderHistory();
     return;
   }
 
-  // 録音は止めない。iOS Safari ではマイク停止のたびにオーディオセッションが
-  // 切り替わり、再生中（再生直前）の翻訳音声が途中で切れることがあるため、
-  // キャプチャは生かしたまま、送る音声だけを無音テールに切り替える。
-  // （マイク音声は handleMicPcmChunk 側で、押下中・自動モード以外は捨てられる）
+  if (!turn) {
+    setStatus('ready');
+    resetIdleTimer();
+    return;
+  }
 
-  // 発話終了の合図は audioStreamEnd ではなく「無音フレームの継続送信」で行う。
-  // Live Translate は連続ストリーム前提で、無音を聞いて発話の区切りを判定する。
-  // audioStreamEnd を送ると翻訳の末尾が極端に遅れて届く（2026-12-04 プローブで実測:
-  // 無音継続では約1.3秒で完結、audioStreamEnd では12秒以上遅延）。
-  startSilenceTail();
+  turn.sourceText = (turn.sourceText || '').trim();
+  if (!turn.sourceText) {
+    // 何も聞き取れなかったターンは破棄
+    if (state.currentTurn === turn) {
+      state.currentTurn = null;
+    }
+    setStatus('ready');
+    renderHistory();
+    resetIdleTimer();
+    return;
+  }
+
   setStatus('translating');
-  beginResponseWait();
+  void processTurn(turn);
   resetIdleTimer();
+}
+
+// ============================================================================
+// 端末STT → テキスト翻訳 → TTS のパイプライン
+// （Live Translate の聞き取りが弱い言語でも、端末の専用音声認識で原文を正確にする）
+// ============================================================================
+const SPEECH_LANG_MAP = {
+  ja: 'ja-JP',
+  vi: 'vi-VN',
+  en: 'en-US',
+  ko: 'ko-KR',
+  th: 'th-TH',
+  fr: 'fr-FR',
+  de: 'de-DE',
+  es: 'es-ES',
+  it: 'it-IT',
+  pt: 'pt-BR',
+  ru: 'ru-RU',
+  id: 'id-ID',
+  ms: 'ms-MY',
+  fil: 'fil-PH',
+};
+
+function speechLangCode(code) {
+  return SPEECH_LANG_MAP[code] || code;
+}
+
+function startRecognition(sourceLang) {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    showAlert('このブラウザは音声認識に対応していません。Safariで開いてください。');
+    return;
+  }
+
+  const rec = new SR();
+  rec.lang = speechLangCode(sourceLang);
+  rec.interimResults = true;
+  rec.continuous = true;
+  rec.maxAlternatives = 1;
+
+  state.recognition = rec;
+  state.recFinalText = '';
+  state.recRestarts = 0;
+
+  rec.onresult = (event) => {
+    let interim = '';
+    for (let i = event.resultIndex; i < event.results.length; i += 1) {
+      const result = event.results[i];
+      if (result.isFinal) {
+        state.recFinalText += result[0].transcript;
+      } else {
+        interim += result[0].transcript;
+      }
+    }
+    if (state.currentTurn) {
+      state.currentTurn.sourceText = (state.recFinalText + interim).trim();
+      renderHistory();
+    }
+  };
+
+  rec.onerror = (event) => {
+    if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+      showAlert(
+        '音声認識が許可されていません。Safariの設定で、このサイトのマイクと音声認識を許可してください。'
+      );
+    }
+    // no-speech / aborted / audio-capture は静かに終わる（離した時に空ターンとして破棄される）
+  };
+
+  rec.onend = () => {
+    // 押下中なのに認識が勝手に終わったら再開する（iOSは無音で勝手に止まることがある）
+    if (state.pttSide && state.recognition === rec && state.recRestarts < 30) {
+      state.recRestarts += 1;
+      try {
+        rec.start();
+      } catch (_err) {
+        // ignore
+      }
+    }
+  };
+
+  try {
+    rec.start();
+  } catch (_err) {
+    // ignore（多重startなど）
+  }
+}
+
+function stopRecognition() {
+  const rec = state.recognition;
+  state.recognition = null;
+  if (rec) {
+    try {
+      rec.stop();
+    } catch (_err) {
+      // ignore
+    }
+  }
+}
+
+function base64ToBytesLocal(base64) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function geminiGenerate(model, body) {
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(state.apiKey)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(`Gemini APIエラー (${res.status})`);
+  }
+  return res.json();
+}
+
+async function translateTextWithGemini(text, sourceLang, targetLang) {
+  const srcName = findLanguage(sourceLang).nativeName;
+  const tgtName = findLanguage(targetLang).nativeName;
+  const context = buildContextText();
+  const prompt =
+    `You are a translator for a face-to-face travel conversation in Vietnam ` +
+    `(hotels, taxis, restaurants, shopping). Translate the following ${srcName} text ` +
+    `into natural spoken ${tgtName}. Output only the translation, with no explanations, ` +
+    `no quotes, and no romaji/pinyin annotations.` +
+    (context ? `\n\n${context}` : '') +
+    `\n\nText to translate:\n${text}`;
+  const data = await geminiGenerate('gemini-2.5-flash', {
+    contents: [{ parts: [{ text: prompt }] }],
+    generationConfig: { temperature: 0.3 },
+  });
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  const translated = parts.map((p) => p.text || '').join('').trim();
+  if (!translated) {
+    throw new Error('翻訳結果が空でした。');
+  }
+  return translated;
+}
+
+async function synthesizeSpeechWithGemini(text) {
+  const data = await geminiGenerate('gemini-2.5-flash-preview-tts', {
+    contents: [{ parts: [{ text }] }],
+    generationConfig: {
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } },
+      },
+    },
+  });
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  for (const part of parts) {
+    const inline = part.inlineData || part.inline_data;
+    if (inline && inline.data) {
+      return base64ToBytesLocal(inline.data);
+    }
+  }
+  throw new Error('読み上げ音声を取得できませんでした。');
+}
+
+// 認識済みターンの翻訳→読み上げ→履歴確定
+async function processTurn(turn) {
+  try {
+    const translated = await translateTextWithGemini(
+      turn.sourceText,
+      turn.sourceLang,
+      turn.targetLang
+    );
+    turn.targetText = translated;
+    renderHistory();
+
+    try {
+      const pcm = await synthesizeSpeechWithGemini(translated);
+      turn.audioChunks.push(pcm);
+      if (state.autoplay) {
+        setStatus('playing');
+        await audio.enqueuePcm24k(pcm, 24000);
+      }
+    } catch (ttsErr) {
+      // 読み上げに失敗しても訳文テキストは使えるので続行
+      console.warn('[TTS] 読み上げ生成に失敗:', ttsErr);
+    }
+  } catch (err) {
+    showAlert(err.message || '翻訳に失敗しました。');
+    setStatus('error');
+  } finally {
+    completeTurn(turn);
+    if (!state.pttSide) {
+      setStatus('ready');
+    }
+    resetIdleTimer();
+  }
+}
+
+// ターンを履歴へ確定する（finalizeCurrentTurnIfNeeded と同じ形で保存）
+function completeTurn(turn) {
+  const sourceText = (turn.sourceText || '').trim();
+  const targetText = (turn.targetText || '').trim();
+  const hasAudio = turn.audioChunks.length > 0;
+
+  if (state.currentTurn === turn) {
+    state.currentTurn = null;
+  }
+
+  if (!sourceText && !targetText && !hasAudio) {
+    renderHistory();
+    return;
+  }
+
+  if (hasAudio) {
+    const mergedPcm = concatUint8Arrays(turn.audioChunks);
+    state.audioBuffers.set(turn.id, mergedPcm);
+    pruneAudioBuffers();
+  }
+
+  state.lastSpeakerSide = turn.speaker;
+  state.history.push({
+    id: turn.id,
+    speaker: turn.speaker,
+    sourceLang: turn.sourceLang,
+    targetLang: turn.targetLang,
+    sourceText,
+    targetText,
+    hasAudio,
+    timestamp: turn.timestamp,
+  });
+
+  if (state.history.length > MAX_TEXT_HISTORY) {
+    state.history = state.history.slice(-MAX_TEXT_HISTORY);
+  }
+
+  saveHistoryToSession();
+  renderHistory();
 }
 
 function updatePttUi(side, recording) {
@@ -479,6 +713,12 @@ function updatePttUi(side, recording) {
 // 自動話者判定モード ON/OFF
 // ============================================================================
 async function toggleAutoMode() {
+  // 端末STT方式では自動モード（話者自動判定）は使えない
+  if (!state.autoMode) {
+    showAlert('精度優先の方式では自動モードは使えません。左右のボタンを長押しして話してください。');
+    return;
+  }
+
   if (state.autoMode) {
     disableAutoMode({ disconnect: true });
     return;
@@ -546,6 +786,7 @@ function disableAutoMode({ disconnect = false } = {}) {
 }
 
 function updateAutoModeUi() {
+  if (!el.autoModeBtn || !el.autoModeState) return;
   el.autoModeBtn.setAttribute('aria-pressed', state.autoMode ? 'true' : 'false');
   el.autoModeState.textContent = state.autoMode ? 'ON' : 'OFF';
 }
@@ -813,7 +1054,7 @@ function buildContextText() {
     .slice(-6)
     .map((h) => {
       const src = (h.sourceText || '').trim();
-      const tgt = (h.translatedText || '').trim();
+      const tgt = (h.targetText || '').trim();
       if (!src) return null;
       return tgt ? `[${h.sourceLang}] ${src} → [${h.targetLang}] ${tgt}` : `[${h.sourceLang}] ${src}`;
     })
@@ -1280,7 +1521,17 @@ async function testApiKeyFromModal() {
   el.testKeyBtn.disabled = true;
   setKeyStatus('接続テスト中…', '');
 
-  const result = await GeminiLiveClient.testConnection(key, state.leftLang);
+  let result;
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`
+    );
+    result = res.ok
+      ? { ok: true, message: 'APIキーは有効です（接続OK）。' }
+      : { ok: false, message: `接続に失敗しました (${res.status})。キーを確認してください。` };
+  } catch (_err) {
+    result = { ok: false, message: 'ネットワークエラーで接続できませんでした。' };
+  }
   el.testKeyBtn.disabled = false;
   setKeyStatus(result.message, result.ok ? 'ok' : 'err');
 }
