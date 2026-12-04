@@ -234,7 +234,7 @@ export class AudioEngine {
     if (this.ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
         if (!this.workletLoaded) {
-          await this.ctx.audioWorklet.addModule('./pcm-worklet.js?v=20261204m');
+          await this.ctx.audioWorklet.addModule('./pcm-worklet.js?v=20261204n');
           this.workletLoaded = true;
         }
         this.onDebug('worklet 読込 OK');
