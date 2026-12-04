@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>端末読み上げテスト</title>
+<style>
+  body { font-family: sans-serif; margin: 20px; background: #0d1526; color: #e8eefc; }
+  button { display: block; width: 100%; padding: 18px; margin: 12px 0; font-size: 18px;
+           border-radius: 10px; border: 1px solid #3a4a6b; background: #1c2a4a; color: #e8eefc; }
+  pre { white-space: pre-wrap; font-size: 13px; background: #111c33; padding: 10px; border-radius: 8px; min-height: 200px; }
+</style>
+</head>
+<body>
+<h1>端末読み上げテスト</h1>
+<p>マイクもプライムも使わない、読み上げだけの切り分けページです。</p>
+<button id="btn-ja">日本語テスト「こんにちは、今日はいい天気ですね」</button>
+<button id="btn-vi">ベトナム語テスト「Xin chào, hôm nay thời tiết đẹp」</button>
+<button id="btn-voices">声リストを表示</button>
+<pre id="log"></pre>
+<script>
+  const logEl = document.getElementById('log');
+  function log(msg) {
+    const t = new Date().toLocaleTimeString('ja-JP');
+    logEl.textContent += `[${t}] ${msg}\n`;
+  }
+  function speak(text, lang) {
+    const synth = window.speechSynthesis;
+    if (!synth) { log('speechSynthesis なし'); return; }
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = lang;
+    const voices = synth.getVoices() || [];
+    const prefix = lang.split('-')[0];
+    const voice = voices.find(v => v.lang && v.lang.toLowerCase() === lang.toLowerCase())
+      || voices.find(v => v.lang && v.lang.toLowerCase().startsWith(prefix));
+    if (voice) { utter.voice = voice; }
+    log(`speak: "${text}" lang=${lang} voice=${voice ? voice.name + ' (' + voice.lang + ')' : 'なし(lang指定のみ)'} voices=${voices.length}件`);
+    utter.onstart = () => log('onstart: 開始した');
+    utter.onend = () => log('onend: 終了');
+    utter.onerror = (e) => log(`onerror: ${e.error || '不明'}`);
+    synth.speak(utter);
+    setTimeout(() => log(`3秒後: speaking=${synth.speaking} pending=${synth.pending} paused=${synth.paused}`), 3000);
+  }
+  document.getElementById('btn-ja').addEventListener('click', () => speak('こんにちは、今日はいい天気ですね', 'ja-JP'));
+  document.getElementById('btn-vi').addEventListener('click', () => speak('Xin chào, hôm nay thời tiết đẹp', 'vi-VN'));
+  document.getElementById('btn-voices').addEventListener('click', () => {
+    const voices = window.speechSynthesis ? (window.speechSynthesis.getVoices() || []) : [];
+    log(`voices: ${voices.length}件`);
+    for (const v of voices) log(`  ${v.name} (${v.lang})${v.default ? ' [default]' : ''}`);
+  });
+  if (window.speechSynthesis) {
+    window.speechSynthesis.onvoiceschanged = () => log(`voiceschanged: ${(window.speechSynthesis.getVoices() || []).length}件`);
+  }
+  log('ページ読み込み完了');
+</script>
+</body>
+</html>
