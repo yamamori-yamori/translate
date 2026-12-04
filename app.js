@@ -409,6 +409,8 @@ async function startPushToTalk(side) {
   };
   renderHistory();
 
+  primeSpeechPlayer();
+
   // 音声認識は「押した瞬間」のジェスチャの流れの中で同期的に開始する。
   // await を挟んでから start() すると iOS がユーザー操作とみなさず、
   // 許可ダイアログも出ないまま入力が始まらないことがある
@@ -675,6 +677,29 @@ function stopSpeech() {
   } catch (_err) {
     // ignore
   }
+  try {
+    window.speechSynthesis?.cancel();
+  } catch (_err) {
+    // ignore
+  }
+}
+
+// 押下ジェスチャ内で一度だけ無音を再生し、再生用要素を iOS に許可させる
+// （ジェスチャ外の play() は無音で弾かれることがあるための保険）
+function primeSpeechPlayer() {
+  try {
+    if (speechPlayer.dataset.primed === '1') return;
+    speechPlayer.dataset.primed = '1';
+    const silentBlob = pcmToWavBlob(new Uint8Array(4800), 24000);
+    if (speechObjectUrl) {
+      URL.revokeObjectURL(speechObjectUrl);
+    }
+    speechObjectUrl = URL.createObjectURL(silentBlob);
+    speechPlayer.src = speechObjectUrl;
+    speechPlayer.play().catch(() => {});
+  } catch (_err) {
+    // ignore
+  }
 }
 
 function base64ToBytesLocal(base64) {
@@ -727,23 +752,58 @@ async function translateTextWithGemini(text, sourceLang, targetLang) {
 }
 
 async function synthesizeSpeechWithGemini(text) {
-  const data = await geminiGenerate('gemini-2.5-flash-preview-tts', {
-    contents: [{ parts: [{ text }] }],
-    generationConfig: {
-      responseModalities: ['AUDIO'],
-      speechConfig: {
-        voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } },
-      },
-    },
-  });
-  const parts = data?.candidates?.[0]?.content?.parts || [];
-  for (const part of parts) {
-    const inline = part.inlineData || part.inline_data;
-    if (inline && inline.data) {
-      return base64ToBytesLocal(inline.data);
+  // 短いベトナム語フレーズ（「Cảm ơn bạn」等）は flash-preview-tts が
+  // 「テキストを生成しようとした」という 400 で落ちる（2026-12-04 実測）。
+  // pro-preview-tts は同じ文でも成功するため、pro を主、flash を予備にする。
+  const models = ['gemini-2.5-pro-preview-tts', 'gemini-2.5-flash-preview-tts'];
+  let lastError = null;
+  for (const model of models) {
+    try {
+      const data = await geminiGenerate(model, {
+        contents: [{ parts: [{ text }] }],
+        generationConfig: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } },
+          },
+        },
+      });
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      for (const part of parts) {
+        const inline = part.inlineData || part.inline_data;
+        if (inline && inline.data) {
+          return base64ToBytesLocal(inline.data);
+        }
+      }
+      throw new Error('読み上げ音声を取得できませんでした。');
+    } catch (err) {
+      lastError = err;
     }
   }
-  throw new Error('読み上げ音声を取得できませんでした。');
+  throw lastError || new Error('読み上げ音声を取得できませんでした。');
+}
+
+// 端末内蔵TTSへのフォールバック（Gemini TTS が全滅した時でも声だけは出す）
+function speakWithDeviceTts(text, langCode) {
+  return new Promise((resolve) => {
+    try {
+      const synth = window.speechSynthesis;
+      if (!synth) {
+        resolve(false);
+        return;
+      }
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = speechLangCode(langCode);
+      utter.onend = () => resolve(true);
+      utter.onerror = () => resolve(false);
+      synth.cancel();
+      synth.speak(utter);
+      // onend が来ない環境向けの保険
+      setTimeout(() => resolve(true), Math.min(15000, 1500 + text.length * 350));
+    } catch (_err) {
+      resolve(false);
+    }
+  });
 }
 
 // 認識済みターンの翻訳→読み上げ→履歴確定
@@ -767,8 +827,12 @@ async function processTurn(turn) {
         });
       }
     } catch (ttsErr) {
-      // 読み上げに失敗しても訳文テキストは使えるので続行
-      console.warn('[TTS] 読み上げ生成に失敗:', ttsErr);
+      // Gemini TTS が全滅したら端末内蔵TTSで声だけでも出す
+      console.warn('[TTS] Gemini読み上げに失敗、端末TTSへ:', ttsErr);
+      if (state.autoplay) {
+        setStatus('playing');
+        await speakWithDeviceTts(translated, turn.targetLang);
+      }
     }
   } catch (err) {
     showAlert(err.message || '翻訳に失敗しました。');
