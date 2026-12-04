@@ -8,15 +8,15 @@
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204n';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204o';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
   guessLanguageSide,
-} from './languages.js?v=20261204n';
-import { GeminiLiveClient } from './live-client.js?v=20261204n';
+} from './languages.js?v=20261204o';
+import { GeminiLiveClient } from './live-client.js?v=20261204o';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -199,7 +199,7 @@ function init() {
   syncSettingsForm();
   bindEvents();
   checkOrientationBanner();
-  logDebug('アプリ起動 v20261204n');
+  logDebug('アプリ起動 v20261204o');
 
   // マイク許可が既に下りている端末では、開いた時点で初期化を済ませておく
   // （初回の録音が初期化待ちで消えるのを防ぐ）
@@ -1140,12 +1140,50 @@ function speakWithDeviceTts(text, langCode) {
       } else {
         logDebug(`端末音声: lang指定のみ (${utter.lang})`);
       }
-      utter.onend = () => resolve(true);
-      utter.onerror = () => resolve(false);
-      synth.cancel();
-      synth.speak(utter);
-      // onend が来ない環境向けの保険
-      setTimeout(() => resolve(true), Math.min(15000, 1500 + text.length * 350));
+      let settled = false;
+      const finish = (ok) => {
+        if (!settled) {
+          settled = true;
+          resolve(ok);
+        }
+      };
+      utter.onstart = () => logDebug('端末音声 開始');
+      utter.onend = () => finish(true);
+      utter.onerror = (event) => {
+        logDebug(`端末音声 エラー: ${event.error || '不明'}`);
+        finish(false);
+      };
+      const doSpeak = () => {
+        // paused 状態で止まっていることがあるため resume してから話す
+        try {
+          synth.resume();
+        } catch (_e) {
+          // ignore
+        }
+        synth.speak(utter);
+        // iOS Safari では speak() が無言で落ちて onstart も onend も
+        // 来ないことがある。開始を確認できなければ失敗として返す
+        // （呼び出し側が Gemini の声に切り替える）。
+        setTimeout(() => {
+          if (!settled && !synth.speaking) {
+            logDebug('端末音声 開始せず');
+            finish(false);
+          }
+        }, 1800);
+        // speaking が続いているのに onend が来ない環境向けの保険
+        setTimeout(
+          () => finish(true),
+          Math.min(20000, 3000 + text.length * 400)
+        );
+      };
+      // iOS では cancel() の直後の speak() が落ちることがあるため、
+      // cancel が必要な時だけ少し間を空ける
+      if (synth.speaking || synth.pending) {
+        synth.cancel();
+        setTimeout(doSpeak, 120);
+      } else {
+        doSpeak();
+      }
     } catch (_err) {
       resolve(false);
     }
