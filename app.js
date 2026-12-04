@@ -235,7 +235,18 @@ function syncSettingsForm() {
 // ============================================================================
 // イベント登録
 // ============================================================================
+// ページへの最初のタップでマイクと AudioContext を先に起動しておく。
+// 長押し（PTT）の初回は、マイク許可ダイアログや音声初期化に押下が消費されて
+// 発話が入らないことがある（自動ボタンはタップ式なので先に押すと初期化が済む、
+// という実機での回避策があった）。どのボタンでも、最初のタップで初期化を済ませる。
+function primeAudioOnce() {
+  audio.startCapture().catch(() => {
+    // 許可が得られない場合は何もしない（実際に使う時に改めてエラー表示される）
+  });
+}
+
 function bindEvents() {
+  document.addEventListener('pointerdown', primeAudioOnce, { once: true });
   // 言語選択
   el.langLeft.addEventListener('change', () => {
     state.leftLang = el.langLeft.value;
@@ -737,6 +748,27 @@ function handleOutputTranscript(textChunk, { isPartText = false } = {}) {
   renderHistory();
 }
 
+// PCM16 チャンクの RMS（間引き計算で十分）
+function pcm16Rms(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const count = Math.floor(bytes.byteLength / 2);
+  if (count === 0) return 0;
+  let sum = 0;
+  let n = 0;
+  for (let i = 0; i < count; i += 8) {
+    const s = view.getInt16(i * 2, true);
+    sum += s * s;
+    n += 1;
+  }
+  return Math.sqrt(sum / Math.max(1, n));
+}
+
+// サーバーは発話の前後に無音パディングを長く流し続ける（実測: 0.25秒ごとに
+// 無音チャンクが連続）。これを再生キューに入れると「再生中」状態が張り付き、
+// エコーガードがマイク入力を捨て続けて「自動ONでも入力されない」状態になる。
+// 無音チャンクは履歴保存だけして、再生には回さない。
+const OUTPUT_SILENCE_RMS = 50;
+
 function handleOutputAudioChunk({ pcmBytes, sampleRate }) {
   noteServerActivity();
   ensureActiveTurnForAuto();
@@ -744,7 +776,7 @@ function handleOutputAudioChunk({ pcmBytes, sampleRate }) {
 
   // PTT押下中に届く音声は前ターンの残り。再生するとマイクが拾って
   // エコーになるため、押下中は再生キューに入れない（履歴再生用に保持はする）。
-  if (state.autoplay && !state.pttSide) {
+  if (state.autoplay && !state.pttSide && pcm16Rms(pcmBytes) >= OUTPUT_SILENCE_RMS) {
     audio.enqueuePcm24k(pcmBytes, sampleRate).catch((err) => {
       console.warn('[Audio] 再生エラー:', err);
     });
