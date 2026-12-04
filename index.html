@@ -22,80 +22,59 @@
     <button id="alert-close-btn" class="alert-close-btn" type="button" aria-label="閉じる">✕</button>
   </div>
 
-  <!-- メイン：横画面・左右2分割レイアウト -->
-  <main class="app-grid" id="app-grid">
-    <!-- 左ペイン：相手側（デフォルト：ベトナム語） -->
-    <section class="pane pane-left" id="pane-left" aria-label="相手側エリア">
-      <header class="pane-header">
+  <!-- メイン：1つの会話タイムライン（LINE風）＋下部に左右の話すボタン -->
+  <main class="app-grid chat-layout" id="app-grid">
+    <header class="top-bar">
+      <div class="top-side top-side-left">
         <label class="sr-only" for="lang-left">相手側の言語</label>
         <select id="lang-left" class="lang-select" aria-label="相手側の言語"></select>
         <span id="badge-left" class="pane-badge" aria-live="polite"></span>
-      </header>
-
-      <div class="transcript-area" id="history-left" aria-live="polite">
-        <div class="empty-state" id="empty-left">
-          <p class="empty-main" id="empty-left-main">Nhấn giữ nút bên dưới để nói</p>
-          <p class="empty-sub">下のボタンを長押しして話す</p>
-        </div>
       </div>
 
-      <footer class="pane-footer">
-        <button
-          id="ptt-left"
-          class="ptt-btn ptt-btn-left"
-          type="button"
-          aria-label="相手側：長押しして話す"
-        >
-          <span class="ptt-icon" aria-hidden="true">🎤</span>
-          <span class="ptt-label" id="ptt-left-label">Nhấn giữ để nói</span>
-          <span class="ptt-sub" id="ptt-left-sub">長押しして話す</span>
-        </button>
-      </footer>
-    </section>
-
-    <!-- 中央：細い仕切り＋最小限コントロール -->
-    <aside class="center-bar" aria-label="共通コントロール">
       <div class="status-block" id="status-block" title="接続状態">
         <span class="status-dot" id="status-dot" data-state="idle"></span>
         <span class="status-label" id="status-label">待機</span>
       </div>
 
-      <div class="mic-meter" aria-hidden="true" title="マイク音量">
-        <div class="mic-meter-fill" id="mic-meter-fill"></div>
-      </div>
-    </aside>
-
-    <!-- 右ペイン：自分側（デフォルト：日本語） -->
-    <section class="pane pane-right" id="pane-right" aria-label="自分側エリア">
-      <header class="pane-header">
+      <div class="top-side top-side-right">
         <label class="sr-only" for="lang-right">自分側の言語</label>
         <select id="lang-right" class="lang-select" aria-label="自分側の言語"></select>
         <div class="owner-actions">
           <button id="clear-history-btn" class="icon-btn" type="button" title="会話履歴を消去" aria-label="会話履歴を消去">🗑</button>
           <button id="settings-btn" class="icon-btn" type="button" title="設定・APIキー" aria-label="設定・APIキー">⚙</button>
         </div>
-      </header>
-
-      <div class="transcript-area" id="history-right" aria-live="polite">
-        <div class="empty-state" id="empty-right">
-          <p class="empty-main">下のボタンを長押しして話す</p>
-          <p class="empty-sub">話した内容と翻訳がここに出ます</p>
-        </div>
       </div>
+    </header>
 
-      <footer class="pane-footer">
-        <button
-          id="ptt-right"
-          class="ptt-btn ptt-btn-right"
-          type="button"
-          aria-label="自分側：長押しして話す"
-        >
-          <span class="ptt-icon" aria-hidden="true">🎤</span>
-          <span class="ptt-label" id="ptt-right-label">長押しして話す</span>
-          <span class="ptt-sub" id="ptt-right-sub">押している間だけ録音</span>
-        </button>
-      </footer>
-    </section>
+    <div class="transcript-area chat-area" id="history-chat" aria-live="polite">
+      <div class="empty-state" id="empty-chat">
+        <p class="empty-main" id="empty-left-main">Nhấn giữ nút bên dưới để nói</p>
+        <p class="empty-sub">相手は左のボタン、自分は右のボタンを長押しして話す</p>
+      </div>
+    </div>
+
+    <footer class="talk-bar">
+      <button
+        id="ptt-left"
+        class="ptt-btn ptt-btn-left"
+        type="button"
+        aria-label="相手側：長押しして話す"
+      >
+        <span class="ptt-icon" aria-hidden="true">🎤</span>
+        <span class="ptt-label" id="ptt-left-label">Nhấn giữ để nói</span>
+        <span class="ptt-sub" id="ptt-left-sub">長押しして話す</span>
+      </button>
+      <button
+        id="ptt-right"
+        class="ptt-btn ptt-btn-right"
+        type="button"
+        aria-label="自分側：長押しして話す"
+      >
+        <span class="ptt-icon" aria-hidden="true">🎤</span>
+        <span class="ptt-label" id="ptt-right-label">長押しして話す</span>
+        <span class="ptt-sub" id="ptt-right-sub">押している間だけ録音</span>
+      </button>
+    </footer>
   </main>
 
   <!-- 設定・APIキーモーダル（自分側の⚙ボタンからのみ開く） -->
@@ -151,10 +130,6 @@
           <label class="checkbox-row">
             <input id="autoplay-checkbox" type="checkbox" checked>
             <span>翻訳音声を自動再生する</span>
-          </label>
-          <label class="checkbox-row">
-            <input id="rotate-left-checkbox" type="checkbox">
-            <span>相手側（左）を180度回転して表示する（任意）</span>
           </label>
         </div>
       </div>

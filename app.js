@@ -61,16 +61,12 @@ const el = {
   alertText: document.getElementById('alert-text'),
   alertCloseBtn: document.getElementById('alert-close-btn'),
 
-  paneLeft: document.getElementById('pane-left'),
-  paneRight: document.getElementById('pane-right'),
   langLeft: document.getElementById('lang-left'),
   langRight: document.getElementById('lang-right'),
   badgeLeft: document.getElementById('badge-left'),
-  historyLeft: document.getElementById('history-left'),
-  historyRight: document.getElementById('history-right'),
-  emptyLeft: document.getElementById('empty-left'),
+  historyChat: document.getElementById('history-chat'),
+  emptyChat: document.getElementById('empty-chat'),
   emptyLeftMain: document.getElementById('empty-left-main'),
-  emptyRight: document.getElementById('empty-right'),
 
   pttLeft: document.getElementById('ptt-left'),
   pttLeftLabel: document.getElementById('ptt-left-label'),
@@ -222,14 +218,16 @@ function updateLanguageLabels() {
 }
 
 function applyRotationSetting() {
-  el.paneLeft.classList.toggle('is-rotated', state.rotateLeft);
+  // 1カラムのチャット表示では回転表示は行わない（設定値の互換のため関数は残す）
 }
 
 function syncSettingsForm() {
   el.apiKeyInput.value = state.apiKey;
   el.privacyAckCheckbox.checked = state.privacyAck;
   el.autoplayCheckbox.checked = state.autoplay;
-  el.rotateLeftCheckbox.checked = state.rotateLeft;
+  if (el.rotateLeftCheckbox) {
+    el.rotateLeftCheckbox.checked = state.rotateLeft;
+  }
 }
 
 // ============================================================================
@@ -304,11 +302,13 @@ function bindEvents() {
     localStorage.setItem(STORAGE_KEYS.autoplay, state.autoplay ? '1' : '0');
   });
 
-  el.rotateLeftCheckbox.addEventListener('change', () => {
-    state.rotateLeft = el.rotateLeftCheckbox.checked;
-    localStorage.setItem(STORAGE_KEYS.rotateLeft, state.rotateLeft ? '1' : '0');
-    applyRotationSetting();
-  });
+  if (el.rotateLeftCheckbox) {
+    el.rotateLeftCheckbox.addEventListener('change', () => {
+      state.rotateLeft = el.rotateLeftCheckbox.checked;
+      localStorage.setItem(STORAGE_KEYS.rotateLeft, state.rotateLeft ? '1' : '0');
+      applyRotationSetting();
+    });
+  }
 
   el.alertCloseBtn.addEventListener('click', hideAlert);
 
@@ -380,8 +380,10 @@ async function startPushToTalk(side) {
 
   // 再生中なら即座に停止して話し始められるようにする
   audio.stopPlayback();
+  stopSpeech();
 
   state.pttSide = side;
+  state.recStartRetried = false;
   state.vadSpeaking = false;
   state.vadPreRoll = [];
 
@@ -407,19 +409,13 @@ async function startPushToTalk(side) {
   };
   renderHistory();
 
-  try {
-    // 再生用 AudioContext をユーザー操作内で起こす。
-    // マイクは端末の音声認識（SpeechRecognition）が使うため、
-    // こちらの getUserMedia キャプチャは起動しない（競合防止）。
-    await audio.unlock();
-    setStatus('recording');
-    await requestWakeLock();
-    startRecognition(sourceLang);
-  } catch (err) {
-    stopPushToTalk(side, { abort: true });
-    setStatus('error');
-    showAlert(err.message || 'マイクの起動に失敗しました。');
-  }
+  // 音声認識は「押した瞬間」のジェスチャの流れの中で同期的に開始する。
+  // await を挟んでから start() すると iOS がユーザー操作とみなさず、
+  // 許可ダイアログも出ないまま入力が始まらないことがある
+  // （反対側のボタンを押した時に初めて許可を聞かれる症状の原因）。
+  startRecognition(sourceLang);
+  audio.unlock().catch(() => {});
+  requestWakeLock().catch(() => {});
 }
 
 async function stopPushToTalk(side, { abort = false } = {}) {
@@ -507,6 +503,18 @@ function startRecognition(sourceLang) {
   state.recognition = rec;
   state.recFinalText = '';
   state.recRestarts = 0;
+  state.recStarted = false;
+
+  rec.onstart = () => {
+    state.recStarted = true;
+    if (state.recStartTimer) {
+      clearTimeout(state.recStartTimer);
+      state.recStartTimer = null;
+    }
+    if (state.pttSide) {
+      setStatus('recording');
+    }
+  };
 
   rec.onresult = (event) => {
     let interim = '';
@@ -561,12 +569,39 @@ function startRecognition(sourceLang) {
   } catch (_err) {
     // ignore（多重startなど）
   }
+
+  // 起動ウォッチドッグ: onstart が来ないままなら1回だけ認識を張り直す
+  if (state.recStartTimer) {
+    clearTimeout(state.recStartTimer);
+  }
+  state.recStartTimer = setTimeout(() => {
+    state.recStartTimer = null;
+    if (
+      state.pttSide &&
+      state.recognition === rec &&
+      !state.recStarted &&
+      !state.recStartRetried
+    ) {
+      state.recStartRetried = true;
+      state.recognition = null;
+      try {
+        rec.stop();
+      } catch (_err) {
+        // ignore
+      }
+      startRecognition(sourceLang);
+    }
+  }, 1600);
 }
 
 // 認識を止め、終了（onend）まで待つ Promise を返す。
 // iOS では確定テキストが stop() の後に非同期で届くため、呼び出し側は
 // この Promise を待ってから原文を読む必要がある（即読むと空になる）。
 function stopRecognition() {
+  if (state.recStartTimer) {
+    clearTimeout(state.recStartTimer);
+    state.recStartTimer = null;
+  }
   const rec = state.recognition;
   state.recognition = null;
   if (!rec) return Promise.resolve();
@@ -588,6 +623,58 @@ function stopRecognition() {
       finish();
     }
   });
+}
+
+// ============================================================================
+// 読み上げ再生（WAV + <audio> 要素）
+// Web Audio 経由だと、音声認識で使った iOS のオーディオセッションの影響で
+// 「訳文は出たのに声が出ない」ことがあるため、メディア再生の経路で鳴らす。
+// ============================================================================
+const speechPlayer = new Audio();
+let speechObjectUrl = null;
+
+function pcmToWavBlob(pcmBytes, sampleRate) {
+  const dataLength = pcmBytes.length - (pcmBytes.length % 2);
+  const buffer = new ArrayBuffer(44 + dataLength);
+  const view = new DataView(buffer);
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i += 1) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataLength, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataLength, true);
+  new Uint8Array(buffer, 44).set(pcmBytes.subarray(0, dataLength));
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+function playSpeechPcm(pcmBytes, sampleRate = 24000) {
+  const blob = pcmToWavBlob(pcmBytes, sampleRate);
+  if (speechObjectUrl) {
+    URL.revokeObjectURL(speechObjectUrl);
+  }
+  speechObjectUrl = URL.createObjectURL(blob);
+  speechPlayer.src = speechObjectUrl;
+  return speechPlayer.play();
+}
+
+function stopSpeech() {
+  try {
+    speechPlayer.pause();
+  } catch (_err) {
+    // ignore
+  }
 }
 
 function base64ToBytesLocal(base64) {
@@ -675,7 +762,9 @@ async function processTurn(turn) {
       turn.audioChunks.push(pcm);
       if (state.autoplay) {
         setStatus('playing');
-        await audio.enqueuePcm24k(pcm, 24000);
+        await playSpeechPcm(pcm).catch(() => {
+          // 自動再生がブロックされても訳文は表示できている（🔊で手動再生できる）
+        });
       }
     } catch (ttsErr) {
       // 読み上げに失敗しても訳文テキストは使えるので続行
@@ -736,9 +825,7 @@ function completeTurn(turn) {
 
 function updatePttUi(side, recording) {
   const btn = side === 'left' ? el.pttLeft : el.pttRight;
-  const pane = side === 'left' ? el.paneLeft : el.paneRight;
   btn.classList.toggle('is-recording', recording);
-  pane.classList.toggle('is-active', recording);
 }
 
 // ============================================================================
@@ -1337,15 +1424,16 @@ function renderHistory() {
     });
   }
 
-  renderPaneHistory(el.historyLeft, el.emptyLeft, items, 'left');
-  renderPaneHistory(el.historyRight, el.emptyRight, items, 'right');
+  renderChatHistory(items);
 }
 
-function renderPaneHistory(containerEl, emptyEl, items, paneSide) {
+// 1つのタイムラインに吹き出しで描く（左の話者は左寄せ、右の話者は右寄せ）
+function renderChatHistory(items) {
+  const containerEl = el.historyChat;
   containerEl.textContent = '';
 
   if (items.length === 0) {
-    containerEl.appendChild(emptyEl);
+    containerEl.appendChild(el.emptyChat);
     return;
   }
 
@@ -1353,15 +1441,14 @@ function renderPaneHistory(containerEl, emptyEl, items, paneSide) {
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
     const isLatest = i === lastIndex;
-    const isIncoming = item.speaker !== paneSide;
 
-    const card = document.createElement('article');
-    card.className = 'turn-card';
-    if (isIncoming) {
-      card.classList.add(paneSide === 'left' ? 'is-incoming-left' : 'is-incoming-right');
-    }
-    if (isLatest) card.classList.add('is-latest');
-    if (item.isStreaming) card.classList.add('is-streaming');
+    const row = document.createElement('div');
+    row.className = `msg-row msg-${item.speaker}`;
+
+    const bubble = document.createElement('article');
+    bubble.className = 'msg-bubble';
+    if (isLatest) bubble.classList.add('is-latest');
+    if (item.isStreaming) bubble.classList.add('is-streaming');
 
     // メタ行（話者方向ラベル＋時刻＋再再生ボタン）
     const meta = document.createElement('div');
@@ -1386,32 +1473,36 @@ function renderPaneHistory(containerEl, emptyEl, items, paneSide) {
       replayBtn.disabled = true;
     } else {
       replayBtn.addEventListener('click', () => {
-        audio.replayPcm24k(pcm).catch((err) => showAlert(err.message));
+        playSpeechPcm(pcm).catch(() => {
+          showAlert('音声を再生できませんでした。');
+        });
       });
     }
     meta.appendChild(replayBtn);
-    card.appendChild(meta);
+    bubble.appendChild(meta);
 
     // 訳文（大きく表示）
     const translatedP = document.createElement('p');
     translatedP.className = 'turn-translated';
     translatedP.textContent = item.targetText || (item.isStreaming ? '…' : '（音声のみ）');
-    card.appendChild(translatedP);
+    bubble.appendChild(translatedP);
 
     // 原文（小さく表示）
     if (item.sourceText) {
       const originalP = document.createElement('p');
       originalP.className = 'turn-original';
       originalP.textContent = item.sourceText;
-      card.appendChild(originalP);
+      bubble.appendChild(originalP);
     }
 
-    containerEl.appendChild(card);
+    row.appendChild(bubble);
+    containerEl.appendChild(row);
   }
 
   // 最新発話へ自動スクロール
   containerEl.scrollTop = containerEl.scrollHeight;
 }
+
 
 function formatTime(ts) {
   const d = new Date(ts);
@@ -1430,6 +1521,7 @@ function setStatus(next) {
 }
 
 function updateMicMeter(percent) {
+  if (!el.micMeterFill) return;
   const isPortraitCompact = window.matchMedia('(orientation: portrait) and (max-width: 600px)').matches;
   if (isPortraitCompact) {
     el.micMeterFill.style.width = `${percent}%`;

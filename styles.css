@@ -758,3 +758,106 @@ body {
     width: 0%;
   }
 }
+
+/* ==========================================================================
+   チャットレイアウト（LINE風・1タイムライン＋下部ボタン）
+   ========================================================================== */
+.app-grid.chat-layout {
+  display: flex;
+  flex-direction: column;
+  grid-template-columns: none;
+}
+
+.top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.top-side {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.top-bar .status-block {
+  flex-direction: row;
+  gap: 6px;
+}
+
+.chat-area {
+  gap: 8px;
+  padding: 12px;
+}
+
+.msg-row {
+  display: flex;
+  width: 100%;
+}
+
+.msg-row.msg-left {
+  justify-content: flex-start;
+}
+
+.msg-row.msg-right {
+  justify-content: flex-end;
+}
+
+.msg-bubble {
+  max-width: 84%;
+  border-radius: 16px;
+  padding: 8px 12px 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.msg-row.msg-left .msg-bubble {
+  background: var(--left-tint);
+  border-color: rgba(16, 185, 129, 0.45);
+  border-bottom-left-radius: 4px;
+}
+
+.msg-row.msg-right .msg-bubble {
+  background: var(--right-tint);
+  border-color: rgba(59, 130, 246, 0.45);
+  border-bottom-right-radius: 4px;
+}
+
+.msg-bubble.is-latest {
+  border-width: 2px;
+}
+
+.msg-bubble.is-streaming {
+  opacity: 0.92;
+  border-style: dashed;
+}
+
+.msg-bubble .turn-translated {
+  font-size: 20px;
+}
+
+.msg-row:not(:last-child) .msg-bubble .turn-translated {
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.talk-bar {
+  display: flex;
+  gap: 10px;
+  padding: 8px 10px calc(10px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.talk-bar .ptt-btn {
+  flex: 1 1 0;
+  width: auto;
+}
