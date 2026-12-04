@@ -281,9 +281,10 @@ export class GeminiLiveClient {
     };
 
     if (mode === 'single') {
-      // 未検証: translationConfig の厳密なフィールド名・ネスト位置は Live API v1beta 仕様に依存
-      // 公開SDK例では LiveConnectConfig.translationConfig に targetLanguageCode / echoTargetLanguage を渡す形式
-      setup.translationConfig = {
+      // 検証済み（2026-12-04 実機エラーで判明）: translationConfig は setup 直下ではなく
+      // generationConfig の中に入れるのが正しいワイヤ形式。
+      // setup 直下に置くと "Unknown name \"translationConfig\" at 'setup'" (code 1007) で切断される。
+      setup.generationConfig.translationConfig = {
         targetLanguageCode,
         echoTargetLanguage: false,
       };
