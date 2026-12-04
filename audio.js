@@ -234,7 +234,7 @@ export class AudioEngine {
     if (this.ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
         if (!this.workletLoaded) {
-          await this.ctx.audioWorklet.addModule('./pcm-worklet.js?v=20261204d');
+          await this.ctx.audioWorklet.addModule('./pcm-worklet.js?v=20261204e');
           this.workletLoaded = true;
         }
         this.onDebug('worklet 読込 OK');
@@ -270,8 +270,15 @@ export class AudioEngine {
   }
 
   async startCapture() {
-    await this.ensureMicrophone();
+    // チャンク受付は初期化の完了を待たずに有効化する。
+    // 初期化中に話し始めても、ノード接続直後から録音に乗るようにするため。
     this.isCapturing = true;
+    try {
+      await this.ensureMicrophone();
+    } catch (err) {
+      this.isCapturing = false;
+      throw err;
+    }
   }
 
   stopCapture() {
