@@ -131,6 +131,7 @@ export class GeminiLiveClient {
       targetLanguageCode,
       sourceLanguageName,
       targetLanguageName,
+      contextText,
       leftLangName,
       rightLangName,
       leftLangCode,
@@ -216,6 +217,7 @@ export class GeminiLiveClient {
           targetLanguageCode,
           sourceLanguageName,
           targetLanguageName,
+          contextText,
           leftLangName,
           rightLangName,
           leftLangCode,
@@ -277,6 +279,7 @@ export class GeminiLiveClient {
     targetLanguageCode,
     sourceLanguageName,
     targetLanguageName,
+    contextText,
     leftLangName,
     rightLangName,
     leftLangCode,
@@ -302,15 +305,20 @@ export class GeminiLiveClient {
       // ボタンで選んだ側の言語を話すことをモデルへ明示し、自動判定を寄せる。
       // ネイティブ発音では差が出ないが、訛りのある発話での誤判定を減らす狙い
       // （2026-12-04 プローブ: 言語コード付きで判定結果が返ることも確認）。
+      // あわせて直前の会話履歴を渡し、代名詞・話題・口調の文脈を引き継がせる。
+      const instructionParts = [];
       if (sourceLanguageName && targetLanguageName) {
+        instructionParts.push(
+          `The speaker is speaking ${sourceLanguageName}. ` +
+            `Translate everything they say into ${targetLanguageName}.`
+        );
+      }
+      if (contextText) {
+        instructionParts.push(contextText);
+      }
+      if (instructionParts.length > 0) {
         setup.systemInstruction = {
-          parts: [
-            {
-              text:
-                `The speaker is speaking ${sourceLanguageName}. ` +
-                `Translate everything they say into ${targetLanguageName}.`,
-            },
-          ],
+          parts: [{ text: instructionParts.join('\n\n') }],
         };
       }
     } else {
@@ -324,7 +332,8 @@ export class GeminiLiveClient {
               `You are a simultaneous two-way voice interpreter between ${leftLangName} (${leftLangCode}) ` +
               `and ${rightLangName} (${rightLangCode}). ` +
               `Detect which of the two languages is being spoken and translate naturally into the other language. ` +
-              `Speak only the translation without explanations or extra commentary.`,
+              `Speak only the translation without explanations or extra commentary.` +
+              (contextText ? `\n\n${contextText}` : ''),
           },
         ],
       };

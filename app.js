@@ -408,7 +408,10 @@ async function startPushToTalk(side) {
         targetLanguageCode: targetLang,
         sourceLanguageName: findLanguage(sourceLang).nativeName,
         targetLanguageName: findLanguage(targetLang).nativeName,
-        forceNew: true,
+        // セッションは使い回して会話の流れをモデル側に残す（文脈対応）。
+        // 張り替えが必要になった場合（60秒休止・方向切替）は、
+        // 直前の履歴を contextText で渡して文脈を引き継ぐ。
+        contextText: buildContextText(),
       })
       .catch((err) => {
         if (state.pttSide === side) {
@@ -504,6 +507,7 @@ async function startAutoSession() {
     rightLangCode: state.rightLang,
     leftLangName: leftLangInfo.nativeName,
     rightLangName: rightLangInfo.nativeName,
+    contextText: buildContextText(),
   });
 
   if (state.autoMode && !state.pttSide) {
@@ -765,6 +769,26 @@ function handleTurnComplete() {
   }
 
   resetIdleTimer();
+}
+
+// 直近の会話履歴を、再接続時にモデルへ渡す文脈テキストにする。
+// セッションが張り替わっても代名詞・固有名詞・口調が引き継がれるように。
+function buildContextText() {
+  const lines = state.history
+    .slice(-6)
+    .map((h) => {
+      const src = (h.sourceText || '').trim();
+      const tgt = (h.translatedText || '').trim();
+      if (!src) return null;
+      return tgt ? `[${h.sourceLang}] ${src} → [${h.targetLang}] ${tgt}` : `[${h.sourceLang}] ${src}`;
+    })
+    .filter(Boolean);
+  if (lines.length === 0) return '';
+  return (
+    'Conversation so far, for context. Translate the new utterance consistently with it ' +
+    '(pronouns, names, places, and tone of voice):\n' +
+    lines.join('\n')
+  );
 }
 
 // ============================================================================
