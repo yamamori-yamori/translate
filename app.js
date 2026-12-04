@@ -1,20 +1,21 @@
 /**
  * Live Translator メインアプリケーション（テキスト専用・疑似ストリーミング版）
  * - 1つの会話タイムライン（LINE風）＋下部に左右の Push-to-Talk ボタン
- * - 押している間はローカル録音し、約2.5秒ごとに途中までの音声を Gemini に送って
- *   暫定の原文＋訳文を吹き出しに流し込む（疑似ストリーミング）
+ * - 押している間はローカル録音し、無音の区切りごとに文節を Gemini に送って
+ *   確定させ、吹き出しの中で文字が継ぎ足されていく（疑似ストリーミング）。
+ *   長い区間の途中経過も末尾暫定として先行表示する
  * - ボタンを離したら全文音声で確定版を取り直す
  * - 音声の読み上げは行わない（2026-12-04 本人指定でテキストのみに確定）
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204v';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204w';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
-} from './languages.js?v=20261204v';
+} from './languages.js?v=20261204w';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -27,9 +28,14 @@ const STORAGE_KEYS = {
 
 const MAX_TEXT_HISTORY = 80; // 画面保持する最大テキスト履歴数
 
-// 疑似ストリーミングのパラメータ
-const INTERIM_INTERVAL_MS = 2500; // 暫定翻訳を送る間隔
-const INTERIM_MIN_BYTES = 32000; // 暫定翻訳を始める最小録音量（16kHz/16bit で約1秒）
+// 疑似ストリーミング（区切り方式）のパラメータ。
+// 録音を文節ごとに区切って順に確定させ、文字が継ぎ足されて生えていくようにする。
+const SEGMENT_SILENCE_MS = 700; // この長さの無音で文節を区切る
+const SEGMENT_MIN_MS = 1200; // 区切るための最小の区間長
+const SEGMENT_MAX_MS = 12000; // 無音がなくてもこの長さで強制的に区切る
+const SEGMENT_RMS_THRESHOLD = 0.018; // 発話とみなす音量の下限
+const TAIL_INTERIM_MS = 2000; // 末尾（現在の区間）の暫定表示を更新する間隔
+const BYTES_PER_MS = 32; // 16kHz/16bit = 32 bytes/ms
 
 const STATUS_LABELS = {
   idle: '待機',
@@ -98,10 +104,10 @@ const state = {
   captureReady: false,
   startCapturePromise: null,
 
-  // 疑似ストリーミング制御
-  interimTimerId: null,
-  interimSeq: 0,
-  interimInFlight: false,
+  // 疑似ストリーミング制御（末尾暫定の表示用）
+  tailTimerId: null,
+  tailSeq: 0,
+  tailInFlight: false,
 
   wakeLock: null,
 };
@@ -152,9 +158,9 @@ function init() {
   bindEvents();
   checkOrientationBanner();
   if (el.debugRev) {
-    el.debugRev.textContent = 'rev 20261204v';
+    el.debugRev.textContent = 'rev 20261204w';
   }
-  logDebug('アプリ起動 v20261204v（テキスト専用）');
+  logDebug('アプリ起動 v20261204w（テキスト専用）');
 
   // マイク許可が既に下りている端末では、開いた時点で初期化を済ませておく
   // （初回の録音が初期化待ちで消えるのを防ぐ）
@@ -365,6 +371,18 @@ async function startPushToTalk(side) {
     targetText: '',
     micChunks: [],
     micBytes: 0,
+    // 区切り方式ストリーミングの状態
+    segments: [], // 確定した区間 [{source, translation}]
+    segChunks: [], // 現在の区間の録音チャンク
+    segBytes: 0,
+    segSilenceMs: 0,
+    segHasSpeech: false,
+    openSeq: 0, // 現在の区間の番号（末尾暫定の対応付け用）
+    tailSource: '',
+    tailTranslation: '',
+    segmentChain: Promise.resolve(),
+    carryChunks: [], // 処理に失敗した区間を次の区間へ持ち越す
+    carryBytes: 0,
     timestamp: Date.now(),
   };
   renderHistory();
@@ -396,7 +414,7 @@ async function startPushToTalk(side) {
     logDebug('録音開始 OK');
     setStatus('recording');
     requestWakeLock().catch(() => {});
-    startInterimLoop();
+    startTailLoop();
   } catch (err) {
     hideWaitToast();
     logDebug(`録音開始 エラー: ${err.message || err}`);
@@ -410,9 +428,9 @@ async function stopPushToTalk(side, { abort = false } = {}) {
   if (state.pttSide !== side) return;
   state.pttSide = null;
   updatePttUi(side, false);
-  stopInterimLoop();
-  // 進行中の暫定リクエストの結果は破棄する（確定版を取り直すため）
-  state.interimSeq += 1;
+  stopTailLoop();
+  // 進行中の末尾暫定リクエストの結果は破棄する（確定処理に任せるため）
+  state.tailSeq += 1;
 
   const turn = state.currentTurn;
 
@@ -457,51 +475,183 @@ async function stopPushToTalk(side, { abort = false } = {}) {
   // キャプチャ自体は止めない（止めると iOS のオーディオセッションが切り替わり
   // 次の録音開始が不安定になるため、チャンクを捨てる方式で「止めた」扱いにする）
   setStatus('translating');
-  void processRecordedTurn(turn);
+  void finalizeRecordedTurn(turn);
+}
+
+// 離した後の確定処理：残りの区間を閉じ、全区間の完了を待ってターンにする。
+// 区間が1つも作れなかった短い発話は、従来どおり全文音声で処理する。
+async function finalizeRecordedTurn(turn) {
+  closeSegment(turn);
+  await turn.segmentChain;
+  // 失敗して持ち越された音声が残っていたら、最後にもう一度だけ試す
+  if (turn.carryBytes >= 32000 * 0.4) {
+    const pcm = concatUint8Arrays(turn.carryChunks);
+    turn.carryChunks = [];
+    turn.carryBytes = 0;
+    await processSegment(turn, pcm);
+  }
+  if (turn.segments.length > 0) {
+    turn.tailSource = '';
+    turn.tailTranslation = '';
+    refreshTurnDisplayText(turn);
+    logDebug(`確定: ${turn.segments.length}区間`);
+    completeTurn(turn);
+    if (!state.pttSide) {
+      setStatus('ready');
+    }
+    return;
+  }
+  await processRecordedTurn(turn);
 }
 
 // ============================================================================
-// 疑似ストリーミング（録音中に途中までの音声で暫定翻訳を流す）
+// 疑似ストリーミング（区切り方式：文節ごとに確定させて文字を継ぎ足す）
 // ============================================================================
-function startInterimLoop() {
-  stopInterimLoop();
-  state.interimTimerId = setInterval(() => {
-    void runInterimPass();
-  }, INTERIM_INTERVAL_MS);
+// 現在の区間を閉じて、処理キュー（segmentChain）に積む。
+// 発話を含まない区間（無音だけ）は送らずに捨てる。
+function closeSegment(turn) {
+  const hasSpeech = turn.segHasSpeech;
+  const chunks = turn.carryChunks.concat(turn.segChunks);
+  const bytes = turn.carryBytes + turn.segBytes;
+  turn.carryChunks = [];
+  turn.carryBytes = 0;
+  turn.segChunks = [];
+  turn.segBytes = 0;
+  turn.segSilenceMs = 0;
+  turn.segHasSpeech = false;
+  turn.openSeq += 1;
+  turn.tailSource = '';
+  turn.tailTranslation = '';
+  refreshTurnDisplayText(turn);
+  if (!hasSpeech || bytes < 32000 * 0.4) {
+    return;
+  }
+  const pcm = concatUint8Arrays(chunks);
+  turn.segmentChain = turn.segmentChain.then(() => processSegment(turn, pcm));
 }
 
-function stopInterimLoop() {
-  if (state.interimTimerId) {
-    clearInterval(state.interimTimerId);
-    state.interimTimerId = null;
+// 1区間の音声を文字起こし＋翻訳して、ターンの確定区間に追加する。
+// 失敗した区間は次の区間の先頭に持ち越して、音声が消えないようにする。
+async function processSegment(turn, pcm) {
+  const context = buildSegmentContext(turn);
+  let result = await transcribeAndTranslateWithGemini(
+    pcm,
+    turn.sourceLang,
+    turn.targetLang,
+    context
+  ).catch(() => null);
+  if (!result) {
+    try {
+      const transcript = await transcribeAudioWithGemini(pcm, turn.sourceLang);
+      if (transcript) {
+        const translation = await translateTextWithGemini(
+          transcript,
+          turn.sourceLang,
+          turn.targetLang,
+          context
+        );
+        result = { source: transcript, translation };
+      }
+    } catch (_e) {
+      // フォールバックも失敗したら下の持ち越しへ
+    }
+  }
+  if (result && result.source) {
+    turn.segments.push({ source: result.source, translation: result.translation });
+    refreshTurnDisplayText(turn);
+    renderHistory();
+    logDebug(
+      `区間確定 ${turn.segments.length}: 「${result.source.slice(0, 20)}」→「${result.translation.slice(0, 20)}」`
+    );
+  } else if (!result) {
+    turn.carryChunks = [pcm];
+    turn.carryBytes = pcm.length;
+    logDebug('区間処理 失敗（次の区間へ持ち越し）');
+  }
+  // result があって source が空 = 無音区間なのでそのまま捨てる
+}
+
+// 表示用テキスト = 確定区間の連結 ＋ 末尾暫定
+function refreshTurnDisplayText(turn) {
+  const src = turn.segments.map((s) => s.source).filter(Boolean);
+  const tgt = turn.segments.map((s) => s.translation).filter(Boolean);
+  if (turn.tailSource) src.push(turn.tailSource);
+  if (turn.tailTranslation) tgt.push(turn.tailTranslation);
+  turn.sourceText = joinParts(src, turn.sourceLang);
+  turn.targetText = joinParts(tgt, turn.targetLang);
+}
+
+// 日本語・中国語・韓国語は区切りを詰め、それ以外はスペースでつなぐ
+function joinParts(parts, langCode) {
+  const sep = ['ja', 'zh', 'ko'].includes(langCode) ? '' : ' ';
+  return parts.join(sep);
+}
+
+// 区間翻訳用の文脈 = 会話履歴 ＋ このターンで確定済みの前半
+function buildSegmentContext(turn) {
+  const base = buildContextText();
+  if (!turn.segments.length) {
+    return base;
+  }
+  const earlier = turn.segments
+    .map((s) => `[${turn.sourceLang}] ${s.source} → [${turn.targetLang}] ${s.translation}`)
+    .join('\n');
+  const extra =
+    'Earlier parts of the current utterance (already shown to the user; ' +
+    'translate the new audio continuing from them):\n' +
+    earlier;
+  return base ? `${base}\n\n${extra}` : extra;
+}
+
+// ============================================================================
+// 末尾暫定（現在の区間が長い時に、途中までの訳を先行表示する）
+// ============================================================================
+function startTailLoop() {
+  stopTailLoop();
+  state.tailTimerId = setInterval(() => {
+    void runTailPass();
+  }, TAIL_INTERIM_MS);
+}
+
+function stopTailLoop() {
+  if (state.tailTimerId) {
+    clearInterval(state.tailTimerId);
+    state.tailTimerId = null;
   }
 }
 
-async function runInterimPass() {
+async function runTailPass() {
   const turn = state.currentTurn;
   if (!turn || state.pttSide !== turn.speaker) return;
-  if (state.interimInFlight) return;
-  if (!turn.micChunks || turn.micBytes < INTERIM_MIN_BYTES) return;
+  if (state.tailInFlight) return;
+  // 区間が約2.5秒を超えたら末尾暫定を出す（短い区間は確定を待つ）
+  if (turn.carryBytes + turn.segBytes < 32000 * 2.5) return;
 
-  // この時点までの録音をスナップショットして送る（録音は継続する）
-  const pcm = concatUint8Arrays(turn.micChunks.slice());
-  const seq = ++state.interimSeq;
-  state.interimInFlight = true;
+  const seq = ++state.tailSeq;
+  const openSeq = turn.openSeq;
+  const pcm = concatUint8Arrays(turn.carryChunks.concat(turn.segChunks));
+  state.tailInFlight = true;
   try {
     const combined = await transcribeAndTranslateWithGemini(
       pcm,
       turn.sourceLang,
-      turn.targetLang
+      turn.targetLang,
+      buildSegmentContext(turn)
     ).catch(() => null);
-    // まだ同じターンを録音中で、最後に送った暫定リクエストなら反映する
-    if (state.currentTurn === turn && seq === state.interimSeq && combined && combined.source) {
-      turn.sourceText = combined.source;
-      turn.targetText = combined.translation;
+    if (
+      state.currentTurn === turn &&
+      turn.openSeq === openSeq &&
+      seq === state.tailSeq &&
+      combined &&
+      combined.source
+    ) {
+      turn.tailSource = combined.source;
+      turn.tailTranslation = combined.translation;
+      refreshTurnDisplayText(turn);
       renderHistory();
-      logDebug(`暫定: 「${combined.source.slice(0, 20)}」→「${combined.translation.slice(0, 20)}」`);
     }
   } finally {
-    state.interimInFlight = false;
+    state.tailInFlight = false;
   }
 }
 
@@ -633,10 +783,15 @@ async function transcribeAudioWithGemini(pcmBytes, sourceLang) {
 // 文字起こしと翻訳を1回の呼び出しでまとめて行う（往復を1回減らして高速化）。
 // 実測では文字起こし単体とほぼ同時間で両方返ってくる（2026-12-04 計測）。
 // JSONとして読めなかった場合は null を返し、呼び出し側が従来の2段処理に戻す。
-async function transcribeAndTranslateWithGemini(pcmBytes, sourceLang, targetLang) {
+async function transcribeAndTranslateWithGemini(
+  pcmBytes,
+  sourceLang,
+  targetLang,
+  contextText
+) {
   const srcName = findLanguage(sourceLang).nativeName;
   const tgtName = findLanguage(targetLang).nativeName;
-  const context = buildContextText();
+  const context = contextText !== undefined ? contextText : buildContextText();
   const wavBytes = pcmToWavBytes(pcmBytes, 16000);
   const data = await geminiGenerate('gemini-3.5-flash', {
     contents: [
@@ -680,10 +835,10 @@ async function transcribeAndTranslateWithGemini(pcmBytes, sourceLang, targetLang
   return null;
 }
 
-async function translateTextWithGemini(text, sourceLang, targetLang) {
+async function translateTextWithGemini(text, sourceLang, targetLang, contextText) {
   const srcName = findLanguage(sourceLang).nativeName;
   const tgtName = findLanguage(targetLang).nativeName;
-  const context = buildContextText();
+  const context = contextText !== undefined ? contextText : buildContextText();
   const prompt =
     `You are a translator for a face-to-face travel conversation in Vietnam ` +
     `(hotels, taxis, restaurants, shopping). Translate the following ${srcName} text ` +
@@ -761,7 +916,7 @@ function pcmToWavBytes(pcmBytes, sampleRate) {
 // ============================================================================
 // マイクPCM入力処理（Push-to-Talk の録音チャンクをターンに溜める）
 // ============================================================================
-function handleMicPcmChunk({ bytes }) {
+function handleMicPcmChunk({ bytes, rms }) {
   if (!state.pttSide) {
     // 押していない間のチャンクは捨てる（キャプチャ自体は生かし続ける）
     return;
@@ -774,6 +929,26 @@ function handleMicPcmChunk({ bytes }) {
   while (turn.micBytes > 32000 * 60 && turn.micChunks.length > 1) {
     turn.micBytes -= turn.micChunks[0].length;
     turn.micChunks.shift();
+  }
+
+  // 区切り判定：現在の区間にも積み、無音の長さで文節を区切る
+  turn.segChunks.push(bytes);
+  turn.segBytes += bytes.length;
+  const chunkMs = bytes.length / BYTES_PER_MS;
+  if (typeof rms === 'number' && rms >= SEGMENT_RMS_THRESHOLD) {
+    turn.segSilenceMs = 0;
+    turn.segHasSpeech = true;
+  } else {
+    turn.segSilenceMs += chunkMs;
+  }
+  const segMs = turn.segBytes / BYTES_PER_MS;
+  if (
+    (turn.segHasSpeech &&
+      turn.segSilenceMs >= SEGMENT_SILENCE_MS &&
+      segMs >= SEGMENT_MIN_MS) ||
+    segMs >= SEGMENT_MAX_MS
+  ) {
+    closeSegment(turn);
   }
 }
 
