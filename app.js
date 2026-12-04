@@ -8,15 +8,15 @@
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204o';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204p';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
   guessLanguageSide,
-} from './languages.js?v=20261204o';
-import { GeminiLiveClient } from './live-client.js?v=20261204o';
+} from './languages.js?v=20261204p';
+import { GeminiLiveClient } from './live-client.js?v=20261204p';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -199,7 +199,7 @@ function init() {
   syncSettingsForm();
   bindEvents();
   checkOrientationBanner();
-  logDebug('アプリ起動 v20261204o');
+  logDebug('アプリ起動 v20261204p');
 
   // マイク許可が既に下りている端末では、開いた時点で初期化を済ませておく
   // （初回の録音が初期化待ちで消えるのを防ぐ）
@@ -1115,6 +1115,10 @@ async function fetchGeminiVoiceInBackground(turn) {
     const bytes = await synthesizeSpeechWithGemini(turn.targetText);
     turn.audioChunks.length = 0;
     turn.audioChunks.push(bytes);
+    // 履歴の吹き出しは state.audioBuffers 側を見るため、こちらにも入れる
+    // （これを忘れると裏で取れた音声が 🔊 ボタンに届かない）
+    state.audioBuffers.set(turn.id, bytes);
+    pruneAudioBuffers();
     logDebug(`裏取得 TTS 差し替え OK (${bytes.length} bytes)`);
     renderHistory();
   } catch (_err) {
@@ -1260,13 +1264,21 @@ async function speakTurn(turn) {
       if (spoken) {
         fetchGeminiVoiceInBackground(turn);
       } else {
-        // 端末の声で読めなかった場合は Gemini の声を表で取得して鳴らす
-        const pcm = await synthesizeSpeechWithGemini(translated);
-        turn.audioChunks.push(pcm);
-        await playSpeechPcm(pcm).catch(async () => {
-          await new Promise((resolve) => setTimeout(resolve, 350));
-          await playSpeechPcm(pcm).catch(() => {});
-        });
+        // 端末の声で読めなかった場合は Gemini の声を表で取得して鳴らす。
+        // 429 の時は表で長く待たず、裏の取得に回して今回は文字のみで終える。
+        try {
+          const pcm = await synthesizeSpeechWithGemini(translated, {
+            failFastOn429: true,
+          });
+          turn.audioChunks.push(pcm);
+          await playSpeechPcm(pcm).catch(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 350));
+            await playSpeechPcm(pcm).catch(() => {});
+          });
+        } catch (_geminiErr) {
+          logDebug('今回は文字のみ（Gemini音声は裏で取得して🔊に入れる）');
+          fetchGeminiVoiceInBackground(turn);
+        }
       }
     } else {
       fetchGeminiVoiceInBackground(turn);
