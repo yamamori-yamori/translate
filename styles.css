@@ -906,3 +906,11 @@ body {
   font-weight: 500;
   color: var(--text-secondary);
 }
+
+.debug-rev {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--warning);
+  padding: 4px 10px 0;
+}
