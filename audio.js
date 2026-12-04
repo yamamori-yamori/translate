@@ -51,14 +51,19 @@ export function downsampleToInt16(float32Data, inputRate, targetRate = TARGET_IN
   const outputLength = Math.max(1, Math.floor(float32Data.length / ratio));
   const out = new Int16Array(outputLength);
 
+  // 単純な間引き・線形補間はエイリアシング（折り返しノイズ）を生んで
+  // 音声認識の精度を落とすため、区間平均（ボックスフィルタ）で落とす。
   for (let i = 0; i < outputLength; i += 1) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const s0 = float32Data[idx] ?? 0;
-    const s1 = float32Data[Math.min(idx + 1, float32Data.length - 1)] ?? s0;
-    const interpolated = s0 + (s1 - s0) * frac;
-    const clamped = Math.max(-1, Math.min(1, interpolated));
+    const start = Math.floor(i * ratio);
+    const end = Math.min(float32Data.length, Math.floor((i + 1) * ratio));
+    let sum = 0;
+    let n = 0;
+    for (let j = start; j < end; j += 1) {
+      sum += float32Data[j];
+      n += 1;
+    }
+    const averaged = n > 0 ? sum / n : float32Data[start] ?? 0;
+    const clamped = Math.max(-1, Math.min(1, averaged));
     out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
   }
 
@@ -138,8 +143,22 @@ export class AudioEngine {
 
   /**
    * マイク取得と PCM キャプチャパイプラインの初期化
+   * 同時呼び出し（PTT開始と事前初期化の競合など）で二重に走ると、
+   * マイクもパイプラインも二重化して音声が二重送信になるため一本化する。
    */
   async ensureMicrophone() {
+    if (this._micInitPromise) {
+      return this._micInitPromise;
+    }
+    this._micInitPromise = this._initMicrophone();
+    try {
+      await this._micInitPromise;
+    } finally {
+      this._micInitPromise = null;
+    }
+  }
+
+  async _initMicrophone() {
     await this.unlock();
 
     if (this.mediaStream) {
@@ -160,9 +179,12 @@ export class AudioEngine {
       this.mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
+          // エコー除去だけ残し、ノイズ抑制と自動ゲインは切る。
+          // 強い音声加工は音声認識の精度を落とすことがあるため
+          // （端末側で一括加工される場合はヒントとして働く）。
           echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
+          noiseSuppression: false,
+          autoGainControl: false,
         },
         video: false,
       });
