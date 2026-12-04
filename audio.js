@@ -129,7 +129,8 @@ export class AudioEngine {
       }
       this.ctx = new AudioCtx();
     }
-    if (this.ctx.state === 'suspended') {
+    // iOS Safari ではマイク停止時などに 'interrupted' 状態にもなるため両方を対象にする
+    if (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted') {
       await this.ctx.resume();
     }
     return this.ctx;
@@ -155,15 +156,28 @@ export class AudioEngine {
       );
     }
 
-    this.mediaStream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
-      video: false,
-    });
+    try {
+      this.mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+        video: false,
+      });
+    } catch (err) {
+      if (err && (err.name === 'NotAllowedError' || err.name === 'SecurityError')) {
+        throw new Error(
+          'マイクが許可されていません。Safariで開いているか確認し、アドレスバー左端のアイコン→' +
+            '「Webサイト設定」→マイクを「許可」にしてください（iPhone/iPadのChromeではマイクが使えません）。'
+        );
+      }
+      if (err && err.name === 'NotFoundError') {
+        throw new Error('マイクが見つかりませんでした。');
+      }
+      throw err;
+    }
 
     this.sourceNode = this.ctx.createMediaStreamSource(this.mediaStream);
     this.zeroGainNode = this.ctx.createGain();
@@ -283,7 +297,11 @@ export class AudioEngine {
     source.connect(this.ctx.destination);
 
     const now = this.ctx.currentTime;
-    const startAt = Math.max(now + 0.02, this.nextPlayTime);
+    // 翻訳音声はモデルから小分けに、再生速度より遅れて届くことがある（実測: 0.25秒の
+    // 音声が約0.45秒間隔）。即時再生すると継ぎ目でブツ切れに聞こえるため、
+    // 再生が途切れた状態からの開始時は 0.35 秒だけ溜めてから流し、後続を継ぎ目なく繋ぐ。
+    const startAt =
+      this.nextPlayTime > now ? this.nextPlayTime : now + 0.35;
     this.nextPlayTime = startAt + audioBuffer.duration;
 
     if (this.echoGuardTimer) {

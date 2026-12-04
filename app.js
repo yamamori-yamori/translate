@@ -442,10 +442,10 @@ function stopPushToTalk(side, { abort = false } = {}) {
     return;
   }
 
-  // 自動モードOFFなら録音停止、ONなら再生終了後に自動待機へ戻る
-  if (!state.autoMode) {
-    audio.stopCapture();
-  }
+  // 録音は止めない。iOS Safari ではマイク停止のたびにオーディオセッションが
+  // 切り替わり、再生中（再生直前）の翻訳音声が途中で切れることがあるため、
+  // キャプチャは生かしたまま、送る音声だけを無音テールに切り替える。
+  // （マイク音声は handleMicPcmChunk 側で、押下中・自動モード以外は捨てられる）
 
   // 発話終了の合図は audioStreamEnd ではなく「無音フレームの継続送信」で行う。
   // Live Translate は連続ストリーム前提で、無音を聞いて発話の区切りを判定する。
@@ -554,9 +554,12 @@ function onLanguageChanged() {
 // マイクPCM入力処理（Push-to-Talk & 自動VAD & エコーミュート）
 // ============================================================================
 function handleMicPcmChunk({ bytes, rms }) {
-  // 音量メータ更新（視覚フィードバック）
-  const level = Math.min(100, Math.round(rms * 550));
-  updateMicMeter(level);
+  // 音量メータ更新（視覚フィードバック）。待機中はキャプチャを生かしているため、
+  // メータは「実際に送っている時」だけ動かす（待機中に動くと録音中と誤解される）
+  if (state.pttSide || state.autoMode) {
+    const level = Math.min(100, Math.round(rms * 550));
+    updateMicMeter(level);
+  }
 
   // 1) Push-to-Talk 押下中：無条件でそのままストリーミング送信
   // ※ 再生/残響ガードより先に判定すること。前ターンの翻訳音声は遅れて
