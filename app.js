@@ -8,15 +8,15 @@
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204l';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204m';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
   guessLanguageSide,
-} from './languages.js?v=20261204l';
-import { GeminiLiveClient } from './live-client.js?v=20261204l';
+} from './languages.js?v=20261204m';
+import { GeminiLiveClient } from './live-client.js?v=20261204m';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -199,7 +199,7 @@ function init() {
   syncSettingsForm();
   bindEvents();
   checkOrientationBanner();
-  logDebug('アプリ起動 v20261204l');
+  logDebug('アプリ起動 v20261204m');
 
   // マイク許可が既に下りている端末では、開いた時点で初期化を済ませておく
   // （初回の録音が初期化待ちで消えるのを防ぐ）
@@ -1030,60 +1030,92 @@ async function translateTextWithGemini(text, sourceLang, targetLang) {
   return translated;
 }
 
-async function synthesizeSpeechWithGemini(text) {
+async function synthesizeOnce(model, text) {
+  const data = await geminiGenerate(model, {
+    contents: [{ parts: [{ text }] }],
+    generationConfig: {
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } },
+      },
+    },
+  });
+  const candidate = data?.candidates?.[0];
+  const parts = candidate?.content?.parts || [];
+  for (const part of parts) {
+    const inline = part.inlineData || part.inline_data;
+    if (inline && inline.data) {
+      return base64ToBytesLocal(inline.data);
+    }
+  }
+  throw new Error(
+    `音声なし (finishReason=${candidate?.finishReason || '不明'})`
+  );
+}
+
+async function synthesizeSpeechWithGemini(text, { failFastOn429 = false } = {}) {
   // 短いベトナム語フレーズ（「Cảm ơn bạn」等）は flash-preview-tts が
   // 「テキストを生成しようとした」という 400 で落ちる（2026-12-04 実測）。
   // pro-preview-tts は同じ文でも成功するため、pro を主、flash を予備にする。
   // また pro でも初回が「音声なし（finishReason=OTHER）」で返ることがあり、
   // リトライで成功する（実測）。そのため各モデル2回まで試す。
+  // 429（毎分の枠切れ）の時は API が15秒待ちを指定してきて、表で待つと
+  // 会話が止まる。failFastOn429 の場合は即座に投げ、呼び出し側が
+  // 端末TTSで即読み上げ＋裏で取り直す形に切り替える。
   const models = ['gemini-2.5-pro-preview-tts', 'gemini-2.5-flash-preview-tts'];
   let lastError = null;
   let totalAttempts = 0;
   for (const model of models) {
     for (let attempt = 1; attempt <= 2; attempt += 1) {
-      // 429（上限）の直後に即リトライしても全部弾かれるため、再試行前に待つ。
-      // 待たずに4連打した実例が 2026-12-04 のログにある。
       if (totalAttempts > 0 && lastError) {
-        let waitMs = 600;
         if (lastError.status === 429) {
-          waitMs = lastError.retryAfterMs
+          if (failFastOn429) {
+            throw lastError;
+          }
+          const waitMs = lastError.retryAfterMs
             ? Math.min(lastError.retryAfterMs, 15000)
             : Math.min(3000 * totalAttempts, 10000);
+          logDebug(`TTS 待機 (${waitMs}ms, 429のため)`);
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 600));
         }
-        logDebug(`TTS 待機 (${waitMs}ms${lastError.status === 429 ? ', 429のため' : ''})`);
-        await new Promise((resolve) => setTimeout(resolve, waitMs));
       }
       totalAttempts += 1;
       try {
-        const data = await geminiGenerate(model, {
-          contents: [{ parts: [{ text }] }],
-          generationConfig: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } },
-            },
-          },
-        });
-        const candidate = data?.candidates?.[0];
-        const parts = candidate?.content?.parts || [];
-        for (const part of parts) {
-          const inline = part.inlineData || part.inline_data;
-          if (inline && inline.data) {
-            const bytes = base64ToBytesLocal(inline.data);
-            logDebug(`TTS OK (${model} ${attempt}回目, ${bytes.length} bytes)`);
-            return bytes;
-          }
-        }
-        throw new Error(
-          `音声なし (finishReason=${candidate?.finishReason || '不明'})`
-        );
+        const bytes = await synthesizeOnce(model, text);
+        logDebug(`TTS OK (${model} ${attempt}回目, ${bytes.length} bytes)`);
+        return bytes;
       } catch (err) {
         lastError = err;
         logDebug(`TTS 失敗 (${model} ${attempt}回目): ${err.message || err}`);
+        if (err.status === 429 && failFastOn429) {
+          throw err;
+        }
       }
     }
   }
   throw lastError || new Error('読み上げ音声を取得できませんでした。');
+}
+
+// 429で端末TTSに切り替えた後、枠が回復する頃に Gemini 音声を裏で取り直し、
+// 取れたら吹き出しの 🔊 を Gemini の声で再生できるように差し替える。
+async function fetchGeminiVoiceInBackground(turn) {
+  await new Promise((resolve) => setTimeout(resolve, 20000));
+  const models = ['gemini-2.5-pro-preview-tts', 'gemini-2.5-flash-preview-tts'];
+  for (const model of models) {
+    try {
+      const bytes = await synthesizeOnce(model, turn.targetText);
+      turn.audioChunks.length = 0;
+      turn.audioChunks.push(bytes);
+      logDebug(`裏取得 TTS OK (${model}, ${bytes.length} bytes)`);
+      renderHistory();
+      return;
+    } catch (_err) {
+      // 次のモデルへ
+    }
+  }
+  logDebug('裏取得 TTS 失敗（端末音声のまま）');
 }
 
 // 端末内蔵TTSへのフォールバック（Gemini TTS が全滅した時でも声だけは出す）
@@ -1136,7 +1168,9 @@ async function processTurn(turn) {
 async function speakTurn(turn) {
   const translated = turn.targetText;
   try {
-    const pcm = await synthesizeSpeechWithGemini(translated);
+    const pcm = await synthesizeSpeechWithGemini(translated, {
+      failFastOn429: true,
+    });
     turn.audioChunks.push(pcm);
     if (state.autoplay) {
       setStatus('playing');
@@ -1153,13 +1187,26 @@ async function speakTurn(turn) {
       });
     }
   } catch (ttsErr) {
-    // Gemini TTS が全滅したら端末内蔵TTSで声だけでも出す
-    console.warn('[TTS] Gemini読み上げに失敗、端末TTSへ:', ttsErr);
-    if (state.autoplay) {
-      setStatus('playing');
-      await audio.suspendForPlayback();
-      state.captureReady = false;
-      await speakWithDeviceTts(translated, turn.targetLang);
+    if (ttsErr && ttsErr.status === 429) {
+      // 毎分の枠切れ: 表で15秒×数回待つと会話が止まるので、端末の声で
+      // すぐ読み上げ、Gemini の声は裏で取り直して 🔊 に差し替える
+      logDebug('TTS 429: 端末TTSで即読み上げ、Gemini音声は裏で再取得');
+      if (state.autoplay) {
+        setStatus('playing');
+        await audio.suspendForPlayback();
+        state.captureReady = false;
+        await speakWithDeviceTts(translated, turn.targetLang);
+      }
+      fetchGeminiVoiceInBackground(turn);
+    } else {
+      // Gemini TTS が全滅したら端末内蔵TTSで声だけでも出す
+      console.warn('[TTS] Gemini読み上げに失敗、端末TTSへ:', ttsErr);
+      if (state.autoplay) {
+        setStatus('playing');
+        await audio.suspendForPlayback();
+        state.captureReady = false;
+        await speakWithDeviceTts(translated, turn.targetLang);
+      }
     }
   } finally {
     completeTurn(turn);
