@@ -234,7 +234,7 @@ export class AudioEngine {
     if (this.ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
         if (!this.workletLoaded) {
-          await this.ctx.audioWorklet.addModule('./pcm-worklet.js?v=20261204g');
+          await this.ctx.audioWorklet.addModule('./pcm-worklet.js?v=20261204h');
           this.workletLoaded = true;
         }
         this.onDebug('worklet 読込 OK');
@@ -286,6 +286,24 @@ export class AudioEngine {
     // 録音セッションが生きていると iOS は再生をイヤホン側（受話口）に
     // 回してしまい、スピーカーから声が聞こえなくなるため。
     this.releaseMicrophone();
+  }
+
+  // 再生専用に切り替える: マイク解放に加えて AudioContext も止める。
+  // Web Audio のセッションが生きているだけでも iOS が録音系セッションを
+  // 維持し、メディア再生がスピーカーへ出ないことがあるため。
+  async suspendForPlayback() {
+    this.releaseMicrophone();
+    if (this.ctx && this.ctx.state === 'running') {
+      try {
+        await Promise.race([
+          this.ctx.suspend(),
+          new Promise((resolve) => setTimeout(resolve, 1000)),
+        ]);
+        this.onDebug(`AudioContext suspended (state=${this.ctx.state})`);
+      } catch (_e) {
+        // ignore
+      }
+    }
   }
 
   /**
