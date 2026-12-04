@@ -8,15 +8,15 @@
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204h';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204i';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
   guessLanguageSide,
-} from './languages.js?v=20261204h';
-import { GeminiLiveClient } from './live-client.js?v=20261204h';
+} from './languages.js?v=20261204i';
+import { GeminiLiveClient } from './live-client.js?v=20261204i';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -199,7 +199,7 @@ function init() {
   syncSettingsForm();
   bindEvents();
   checkOrientationBanner();
-  logDebug('アプリ起動 v20261204h');
+  logDebug('アプリ起動 v20261204i');
 
   // マイク許可が既に下りている端末では、開いた時点で初期化を済ませておく
   // （初回の録音が初期化待ちで消えるのを防ぐ）
