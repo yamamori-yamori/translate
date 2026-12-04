@@ -101,9 +101,10 @@ export function concatUint8Arrays(chunks) {
 }
 
 export class AudioEngine {
-  constructor({ onPcmChunk, onPlaybackStateChange } = {}) {
+  constructor({ onPcmChunk, onPlaybackStateChange, onDebug } = {}) {
     this.onPcmChunk = onPcmChunk || (() => {});
     this.onPlaybackStateChange = onPlaybackStateChange || (() => {});
+    this.onDebug = onDebug || (() => {});
 
     this.ctx = null;
     this.workletLoaded = false;
@@ -178,6 +179,7 @@ export class AudioEngine {
       );
     }
 
+    this.onDebug('マイク取得 開始');
     try {
       this.mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -204,9 +206,13 @@ export class AudioEngine {
       throw err;
     }
 
+    const liveTrack = this.mediaStream.getAudioTracks()[0];
+    this.onDebug(`マイク取得 OK (track=${liveTrack ? liveTrack.readyState : 'なし'})`);
+
     // AudioContext の用意はマイク取得の後に回す。
     // resume() が競合で固まってもマイク取得自体は先に終わらせるため。
     await this.unlock();
+    this.onDebug(`AudioContext state=${this.ctx.state} rate=${this.ctx.sampleRate}`);
 
     this.sourceNode = this.ctx.createMediaStreamSource(this.mediaStream);
     this.zeroGainNode = this.ctx.createGain();
@@ -214,6 +220,10 @@ export class AudioEngine {
 
     const handleFloatChunk = (float32Data) => {
       if (!this.isCapturing) return;
+      if (!this._chunkLogged) {
+        this._chunkLogged = true;
+        this.onDebug('PCM受信 開始');
+      }
       const pcm16 = downsampleToInt16(float32Data, this.ctx.sampleRate, TARGET_INPUT_RATE);
       const rms = computeRms(pcm16);
       const bytes = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
@@ -224,9 +234,10 @@ export class AudioEngine {
     if (this.ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
         if (!this.workletLoaded) {
-          await this.ctx.audioWorklet.addModule('./pcm-worklet.js');
+          await this.ctx.audioWorklet.addModule('./pcm-worklet.js?v=20261204d');
           this.workletLoaded = true;
         }
+        this.onDebug('worklet 読込 OK');
         const workletNode = new AudioWorkletNode(this.ctx, 'pcm-capture-processor');
         workletNode.port.onmessage = (event) => {
           if (event.data instanceof Float32Array) {
@@ -247,6 +258,7 @@ export class AudioEngine {
   }
 
   _setupScriptProcessor(handleFloatChunk) {
+    this.onDebug('ScriptProcessor にフォールバック');
     const bufferSize = 2048;
     const node = this.ctx.createScriptProcessor(bufferSize, 1, 1);
     node.onaudioprocess = (event) => {
