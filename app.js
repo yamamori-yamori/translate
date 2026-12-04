@@ -8,15 +8,15 @@
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204e';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204f';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
   guessLanguageSide,
-} from './languages.js?v=20261204e';
-import { GeminiLiveClient } from './live-client.js?v=20261204e';
+} from './languages.js?v=20261204f';
+import { GeminiLiveClient } from './live-client.js?v=20261204f';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -42,7 +42,7 @@ const VAD_PREROLL_CHUNKS = 3; // 話し始めの頭切れ防止（約250-350ms�
 
 const STATUS_LABELS = {
   idle: '待機',
-  connecting: '接続中',
+  connecting: 'マイク起動中',
   ready: '待機中',
   recording: '録音中',
   listening: '聞取中',
@@ -81,6 +81,7 @@ const el = {
 
   debugBtn: document.getElementById('debug-btn'),
   debugLog: document.getElementById('debug-log'),
+  waitToast: document.getElementById('wait-toast'),
   clearHistoryBtn: document.getElementById('clear-history-btn'),
   settingsBtn: document.getElementById('settings-btn'),
   settingsModal: document.getElementById('settings-modal'),
@@ -150,6 +151,18 @@ function logDebug(msg) {
   console.log('[debug]', msg);
 }
 
+function showWaitToast() {
+  if (el.waitToast) {
+    el.waitToast.hidden = false;
+  }
+}
+
+function hideWaitToast() {
+  if (el.waitToast) {
+    el.waitToast.hidden = true;
+  }
+}
+
 // オーディオ & Live API クライアント初期化
 const audio = new AudioEngine({
   onPcmChunk: handleMicPcmChunk,
@@ -186,7 +199,7 @@ function init() {
   syncSettingsForm();
   bindEvents();
   checkOrientationBanner();
-  logDebug('アプリ起動 v20261204e');
+  logDebug('アプリ起動 v20261204f');
 
   // マイク許可が既に下りている端末では、開いた時点で初期化を済ませておく
   // （初回の録音が初期化待ちで消えるのを防ぐ）
@@ -196,7 +209,12 @@ function init() {
       .then((perm) => {
         if (perm.state === 'granted') {
           logDebug('マイク許可済みのため自動で初期化');
-          audio.startCapture().catch(() => {});
+          audio
+            .startCapture()
+            .then(() => {
+              state.captureReady = true;
+            })
+            .catch(() => {});
         }
       })
       .catch(() => {});
@@ -448,6 +466,10 @@ async function startPushToTalk(side) {
   };
   renderHistory();
 
+  if (!state.captureReady) {
+    showWaitToast();
+  }
+
   try {
     // マイク録音を開始（初期化済みなら即座に返る）。
     // 録音した音声はボタンを離した時点で Gemini に送って文字起こしする。
@@ -467,10 +489,13 @@ async function startPushToTalk(side) {
       ),
     ]);
     await state.startCapturePromise;
+    state.captureReady = true;
+    hideWaitToast();
     logDebug('録音開始 OK');
     setStatus('recording');
     requestWakeLock().catch(() => {});
   } catch (err) {
+    hideWaitToast();
     logDebug(`録音開始 エラー: ${err.message || err}`);
     stopPushToTalk(side, { abort: true });
     setStatus('error');
@@ -487,6 +512,7 @@ async function stopPushToTalk(side, { abort = false } = {}) {
   const turn = state.currentTurn;
 
   if (abort) {
+    hideWaitToast();
     if (turn && state.currentTurn === turn) {
       state.currentTurn = null;
     }
@@ -504,6 +530,7 @@ async function stopPushToTalk(side, { abort = false } = {}) {
     }
     state.startCapturePromise = null;
   }
+  hideWaitToast();
 
   if (!turn) {
     setStatus('ready');
