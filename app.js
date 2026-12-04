@@ -8,15 +8,15 @@
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204k';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204l';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
   guessLanguageSide,
-} from './languages.js?v=20261204k';
-import { GeminiLiveClient } from './live-client.js?v=20261204k';
+} from './languages.js?v=20261204l';
+import { GeminiLiveClient } from './live-client.js?v=20261204l';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -199,7 +199,7 @@ function init() {
   syncSettingsForm();
   bindEvents();
   checkOrientationBanner();
-  logDebug('アプリ起動 v20261204k');
+  logDebug('アプリ起動 v20261204l');
 
   // マイク許可が既に下りている端末では、開いた時点で初期化を済ませておく
   // （初回の録音が初期化待ちで消えるのを防ぐ）
@@ -988,7 +988,19 @@ async function geminiGenerate(model, body) {
     }
   );
   if (!res.ok) {
-    throw new Error(`Gemini APIエラー (${res.status})`);
+    const err = new Error(`Gemini APIエラー (${res.status})`);
+    err.status = res.status;
+    // 429 の場合は本文に再試行までの目安（retryDelay）が入っていることがある
+    try {
+      const bodyText = await res.text();
+      const match = bodyText.match(/"retryDelay"\s*:\s*"([\d.]+)s"/);
+      if (match) {
+        err.retryAfterMs = Math.ceil(parseFloat(match[1]) * 1000);
+      }
+    } catch (_e) {
+      // ignore
+    }
+    throw err;
   }
   return res.json();
 }
@@ -1026,8 +1038,22 @@ async function synthesizeSpeechWithGemini(text) {
   // リトライで成功する（実測）。そのため各モデル2回まで試す。
   const models = ['gemini-2.5-pro-preview-tts', 'gemini-2.5-flash-preview-tts'];
   let lastError = null;
+  let totalAttempts = 0;
   for (const model of models) {
     for (let attempt = 1; attempt <= 2; attempt += 1) {
+      // 429（上限）の直後に即リトライしても全部弾かれるため、再試行前に待つ。
+      // 待たずに4連打した実例が 2026-12-04 のログにある。
+      if (totalAttempts > 0 && lastError) {
+        let waitMs = 600;
+        if (lastError.status === 429) {
+          waitMs = lastError.retryAfterMs
+            ? Math.min(lastError.retryAfterMs, 15000)
+            : Math.min(3000 * totalAttempts, 10000);
+        }
+        logDebug(`TTS 待機 (${waitMs}ms${lastError.status === 429 ? ', 429のため' : ''})`);
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+      totalAttempts += 1;
       try {
         const data = await geminiGenerate(model, {
           contents: [{ parts: [{ text }] }],
