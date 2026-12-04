@@ -9,13 +9,13 @@
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204x';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204y';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
-} from './languages.js?v=20261204x';
+} from './languages.js?v=20261204y';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -30,11 +30,11 @@ const MAX_TEXT_HISTORY = 80; // 画面保持する最大テキスト履歴数
 
 // 疑似ストリーミング（区切り方式）のパラメータ。
 // 録音を文節ごとに区切って順に確定させ、文字が継ぎ足されて生えていくようにする。
-const SEGMENT_SILENCE_MS = 700; // この長さの無音で文節を区切る
-const SEGMENT_MIN_MS = 1200; // 区切るための最小の区間長
+const SEGMENT_SILENCE_MS = 450; // この長さの無音で文節を区切る
+const SEGMENT_MIN_MS = 900; // 区切るための最小の区間長
 const SEGMENT_MAX_MS = 12000; // 無音がなくてもこの長さで強制的に区切る
 const SEGMENT_RMS_THRESHOLD = 0.018; // 発話とみなす音量の下限
-const TAIL_INTERIM_MS = 2000; // 末尾（現在の区間）の暫定表示を更新する間隔
+const TAIL_INTERIM_MS = 1200; // 末尾（現在の区間）の暫定表示を更新する間隔
 const BYTES_PER_MS = 32; // 16kHz/16bit = 32 bytes/ms
 
 const STATUS_LABELS = {
@@ -158,9 +158,9 @@ function init() {
   bindEvents();
   checkOrientationBanner();
   if (el.debugRev) {
-    el.debugRev.textContent = 'rev 20261204x';
+    el.debugRev.textContent = 'rev 20261204y';
   }
-  logDebug('アプリ起動 v20261204x（テキスト専用）');
+  logDebug('アプリ起動 v20261204y（テキスト専用）');
 
   // マイク許可が既に下りている端末では、開いた時点で初期化を済ませておく
   // （初回の録音が初期化待ちで消えるのを防ぐ）
@@ -641,8 +641,8 @@ async function runTailPass() {
   const turn = state.currentTurn;
   if (!turn || state.pttSide !== turn.speaker) return;
   if (state.tailInFlight) return;
-  // 区間が約2.5秒を超えたら末尾暫定を出す（短い区間は確定を待つ）
-  if (turn.carryBytes + turn.segBytes < 32000 * 2.5) return;
+  // 区間が約1.2秒を超えたら末尾暫定を出す（短い区間は確定を待つ）
+  if (turn.carryBytes + turn.segBytes < 32000 * 1.2) return;
 
   const seq = ++state.tailSeq;
   const openSeq = turn.openSeq;
