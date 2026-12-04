@@ -234,7 +234,7 @@ export class AudioEngine {
     if (this.ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
         if (!this.workletLoaded) {
-          await this.ctx.audioWorklet.addModule('./pcm-worklet.js?v=20261204f');
+          await this.ctx.audioWorklet.addModule('./pcm-worklet.js?v=20261204g');
           this.workletLoaded = true;
         }
         this.onDebug('worklet 読込 OK');
@@ -282,7 +282,10 @@ export class AudioEngine {
   }
 
   stopCapture() {
-    this.isCapturing = false;
+    // トラック自体を止めてマイクを解放する。
+    // 録音セッションが生きていると iOS は再生をイヤホン側（受話口）に
+    // 回してしまい、スピーカーから声が聞こえなくなるため。
+    this.releaseMicrophone();
   }
 
   /**
