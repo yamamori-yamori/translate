@@ -144,7 +144,12 @@ export class GeminiLiveClient {
         ? `single:${targetLanguageCode}`
         : `auto:${leftLangCode}:${rightLangCode}`;
 
-    if (this.ws && this.sessionKey === nextKey) {
+    // forceNew: Push-to-Talk では毎回セッションを張り替える。
+    // Live Translate は連続ストリーミング型で、前ターンの翻訳（文字・音声）が
+    // 次ターンの開始後に遅れて流れ続ける（2026-12-04 プローブで実測）。
+    // 同じセッションを使い回すと、その残りが次ターンのマイク送信を
+    // 再生ガードで止めたり、テキストを汚染したりするため、張り替えて遮断する。
+    if (!opts.forceNew && this.ws && this.sessionKey === nextKey) {
       if (this.ws.readyState === WebSocket.OPEN && this.isReady) {
         return Promise.resolve();
       }

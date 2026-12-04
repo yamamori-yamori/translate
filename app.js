@@ -112,6 +112,12 @@ const state = {
   lastSpeakerSide: null,
   status: 'idle',
 
+  // Live Translate は turnComplete を送らない（2026-12-04 実測）ため、
+  // サーバー応答の静穏でターンを確定する。その最終応答時刻と監視タイマ。
+  lastServerActivityAt: 0,
+  responseWaitSince: 0,
+  quietFinalizeTimer: null,
+
   // 進行中のターン（ストリーミング表示用）
   currentTurn: null,
   // 確定済み会話履歴
@@ -399,6 +405,7 @@ async function startPushToTalk(side) {
         apiKey: state.apiKey,
         mode: 'single',
         targetLanguageCode: targetLang,
+        forceNew: true,
       })
       .catch((err) => {
         if (state.pttSide === side) {
@@ -437,6 +444,7 @@ function stopPushToTalk(side, { abort = false } = {}) {
   // サーバーへ発話終了を通知して翻訳を確定させる
   liveClient.sendAudioStreamEnd();
   setStatus('translating');
+  beginResponseWait();
   resetIdleTimer();
 }
 
@@ -536,19 +544,24 @@ function onLanguageChanged() {
 // マイクPCM入力処理（Push-to-Talk & 自動VAD & エコーミュート）
 // ============================================================================
 function handleMicPcmChunk({ bytes, rms }) {
-  // 翻訳音声の再生中＋残響ガード中はマイク送信を完全停止（エコー・無限ループ防止）
-  if (audio.isPlaying || audio.isEchoGuarded) {
-    updateMicMeter(0);
-    return;
-  }
-
   // 音量メータ更新（視覚フィードバック）
   const level = Math.min(100, Math.round(rms * 550));
   updateMicMeter(level);
 
   // 1) Push-to-Talk 押下中：無条件でそのままストリーミング送信
+  // ※ 再生/残響ガードより先に判定すること。前ターンの翻訳音声は遅れて
+  //   ストリーミングされてくるため、ガードを先に見ると押下中の音声が
+  //   丸ごと捨てられ「2回目以降が無反応」になる（2026-12-04 実機デバッグ）。
+  //   押下開始時に stopPlayback() 済み＋セッション張り替え済みなので、
+  //   ここで送ってもエコーループにはならない。
   if (state.pttSide) {
     liveClient.sendAudioPcm16(bytes);
+    return;
+  }
+
+  // 翻訳音声の再生中＋残響ガード中はマイク送信を完全停止（エコー・無限ループ防止）
+  if (audio.isPlaying || audio.isEchoGuarded) {
+    updateMicMeter(0);
     return;
   }
 
@@ -575,6 +588,7 @@ function handleMicPcmChunk({ bytes, rms }) {
         state.vadSpeaking = false;
         liveClient.sendAudioStreamEnd();
         setStatus('translating');
+        beginResponseWait();
         resetIdleTimer();
       }
     } else {
@@ -632,6 +646,7 @@ function ensureActiveTurnForAuto() {
 }
 
 function handleInputTranscript(textChunk) {
+  noteServerActivity();
   ensureActiveTurnForAuto();
   state.currentTurn.sourceText += textChunk;
 
@@ -654,6 +669,7 @@ function handleInputTranscript(textChunk) {
 }
 
 function handleOutputTranscript(textChunk, { isPartText = false } = {}) {
+  noteServerActivity();
   ensureActiveTurnForAuto();
 
   // outputTranscription と modelTurn.parts[].text の両方を受信するケースでの重複追記を防ぐ
@@ -686,10 +702,13 @@ function handleOutputTranscript(textChunk, { isPartText = false } = {}) {
 }
 
 function handleOutputAudioChunk({ pcmBytes, sampleRate }) {
+  noteServerActivity();
   ensureActiveTurnForAuto();
   state.currentTurn.audioChunks.push(pcmBytes);
 
-  if (state.autoplay) {
+  // PTT押下中に届く音声は前ターンの残り。再生するとマイクが拾って
+  // エコーになるため、押下中は再生キューに入れない（履歴再生用に保持はする）。
+  if (state.autoplay && !state.pttSide) {
     audio.enqueuePcm24k(pcmBytes, sampleRate).catch((err) => {
       console.warn('[Audio] 再生エラー:', err);
     });
@@ -717,6 +736,46 @@ function handleTurnComplete() {
   }
 
   resetIdleTimer();
+}
+
+// ============================================================================
+// 静穏ベースのターン確定（turnComplete が来ない Live Translate 用）
+// ============================================================================
+function noteServerActivity() {
+  state.lastServerActivityAt = Date.now();
+}
+
+// 発話終了（ボタン離し / VAD無音確定）から応答待ちに入り、監視を開始する
+function beginResponseWait() {
+  state.responseWaitSince = Date.now();
+  if (state.quietFinalizeTimer) return;
+  state.quietFinalizeTimer = setInterval(() => {
+    const turn = state.currentTurn;
+    if (!turn || state.pttSide) {
+      clearInterval(state.quietFinalizeTimer);
+      state.quietFinalizeTimer = null;
+      return;
+    }
+    // 再生が終わるまでは確定しない（音声チャンクがまだキューに残っている）
+    if (audio.isPlaying || audio.isEchoGuarded) return;
+
+    const now = Date.now();
+    const gotResponse = state.lastServerActivityAt >= (state.responseWaitSince || 0);
+    const quietLongEnough = gotResponse && now - state.lastServerActivityAt >= 3000;
+    const gaveUpWaiting = !gotResponse && now - (state.responseWaitSince || now) >= 10000;
+    if (!quietLongEnough && !gaveUpWaiting) return;
+
+    clearInterval(state.quietFinalizeTimer);
+    state.quietFinalizeTimer = null;
+    finalizeCurrentTurnIfNeeded();
+    if (state.autoMode) {
+      setStatus('listening');
+    } else if (liveClient.connected) {
+      setStatus('ready');
+    } else {
+      setStatus('idle');
+    }
+  }, 500);
 }
 
 function finalizeCurrentTurnIfNeeded() {
