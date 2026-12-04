@@ -9,13 +9,13 @@
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204w';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204x';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
-} from './languages.js?v=20261204w';
+} from './languages.js?v=20261204x';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -158,9 +158,9 @@ function init() {
   bindEvents();
   checkOrientationBanner();
   if (el.debugRev) {
-    el.debugRev.textContent = 'rev 20261204w';
+    el.debugRev.textContent = 'rev 20261204x';
   }
-  logDebug('アプリ起動 v20261204w（テキスト専用）');
+  logDebug('アプリ起動 v20261204x（テキスト専用）');
 
   // マイク許可が既に下りている端末では、開いた時点で初期化を済ませておく
   // （初回の録音が初期化待ちで消えるのを防ぐ）
@@ -491,10 +491,27 @@ async function finalizeRecordedTurn(turn) {
     await processSegment(turn, pcm);
   }
   if (turn.segments.length > 0) {
-    turn.tailSource = '';
-    turn.tailTranslation = '';
-    refreshTurnDisplayText(turn);
-    logDebug(`確定: ${turn.segments.length}区間`);
+    // 全文校正：全文音声で1回取り直し、成功したら確定文を置き換える
+    // （区切りの継ぎ目で意味がずれるのを、最後に文全体で整えるため）。
+    // 失敗したら区間の連結をそのまま採用してターンを失わない。
+    const pcm = concatUint8Arrays(turn.micChunks);
+    const combined = await transcribeAndTranslateWithGemini(
+      pcm,
+      turn.sourceLang,
+      turn.targetLang
+    ).catch(() => null);
+    if (combined && combined.source) {
+      logDebug(
+        `全文校正 OK: 「${combined.source.slice(0, 30)}」→「${combined.translation.slice(0, 30)}」`
+      );
+      turn.sourceText = combined.source;
+      turn.targetText = combined.translation;
+    } else {
+      turn.tailSource = '';
+      turn.tailTranslation = '';
+      refreshTurnDisplayText(turn);
+      logDebug('全文校正 失敗（区間の連結を採用）');
+    }
     completeTurn(turn);
     if (!state.pttSide) {
       setStatus('ready');
