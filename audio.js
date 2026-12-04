@@ -1,0 +1,352 @@
+/**
+ * Web Audio API による音声入出力モジュール
+ * - 入力: マイク音声（任意レート）を 16kHz / 16-bit signed little-endian PCM にダウンサンプリング
+ * - 出力: Gemini Live API から返る 24kHz / 16-bit signed little-endian PCM を途切れなく再生
+ * - エコー防止: 再生中＋残響マージン（350ms）の間は再生中フラグを立ててマイク送信を停止させる
+ */
+
+const TARGET_INPUT_RATE = 16000;
+const OUTPUT_PCM_RATE = 24000;
+const ECHO_GUARD_MS = 350;
+
+/**
+ * Uint8Array -> Base64（大きい配列でもスタックオーバーフローしないチャンク処理）
+ */
+export function uint8ToBase64(bytes) {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode.apply(null, slice);
+  }
+  return btoa(binary);
+}
+
+/**
+ * Base64 -> Uint8Array
+ */
+export function base64ToUint8(base64) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+/**
+ * Float32Array (inputRate) -> Int16Array (16kHz) 線形補間ダウンサンプリング
+ */
+export function downsampleToInt16(float32Data, inputRate, targetRate = TARGET_INPUT_RATE) {
+  if (inputRate === targetRate) {
+    const out = new Int16Array(float32Data.length);
+    for (let i = 0; i < float32Data.length; i += 1) {
+      const s = Math.max(-1, Math.min(1, float32Data[i]));
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    return out;
+  }
+
+  const ratio = inputRate / targetRate;
+  const outputLength = Math.max(1, Math.floor(float32Data.length / ratio));
+  const out = new Int16Array(outputLength);
+
+  for (let i = 0; i < outputLength; i += 1) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = float32Data[idx] ?? 0;
+    const s1 = float32Data[Math.min(idx + 1, float32Data.length - 1)] ?? s0;
+    const interpolated = s0 + (s1 - s0) * frac;
+    const clamped = Math.max(-1, Math.min(1, interpolated));
+    out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+  }
+
+  return out;
+}
+
+/**
+ * Int16Array の RMS（0.0〜1.0）を計算
+ */
+export function computeRms(int16Data) {
+  if (!int16Data || int16Data.length === 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < int16Data.length; i += 1) {
+    const norm = int16Data[i] / 32768;
+    sumSq += norm * norm;
+  }
+  return Math.sqrt(sumSq / int16Data.length);
+}
+
+/**
+ * 複数の Uint8Array（PCMチャンク）を1つに連結する
+ */
+export function concatUint8Arrays(chunks) {
+  let total = 0;
+  for (const chunk of chunks) {
+    total += chunk.byteLength;
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+export class AudioEngine {
+  constructor({ onPcmChunk, onPlaybackStateChange } = {}) {
+    this.onPcmChunk = onPcmChunk || (() => {});
+    this.onPlaybackStateChange = onPlaybackStateChange || (() => {});
+
+    this.ctx = null;
+    this.workletLoaded = false;
+
+    // マイク入力関連
+    this.mediaStream = null;
+    this.sourceNode = null;
+    this.processorNode = null;
+    this.zeroGainNode = null;
+    this.isCapturing = false;
+
+    // 再生関連
+    this.nextPlayTime = 0;
+    this.activeSources = new Set();
+    this.isPlaying = false;
+    this.isEchoGuarded = false;
+    this.echoGuardTimer = null;
+  }
+
+  /**
+   * ユーザー操作（タップ・長押し等）の中で呼び出し、iOS Safari の AudioContext をアンロックする
+   */
+  async unlock() {
+    if (!this.ctx) {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) {
+        throw new Error('このブラウザは Web Audio API に対応していません。');
+      }
+      this.ctx = new AudioCtx();
+    }
+    if (this.ctx.state === 'suspended') {
+      await this.ctx.resume();
+    }
+    return this.ctx;
+  }
+
+  /**
+   * マイク取得と PCM キャプチャパイプラインの初期化
+   */
+  async ensureMicrophone() {
+    await this.unlock();
+
+    if (this.mediaStream) {
+      const activeTrack = this.mediaStream.getAudioTracks().find((t) => t.readyState === 'live');
+      if (activeTrack) {
+        return;
+      }
+      this.releaseMicrophone();
+    }
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error(
+        'マイクAPIを利用できません。HTTPS（または localhost）で開いているか確認してください。'
+      );
+    }
+
+    this.mediaStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+      video: false,
+    });
+
+    this.sourceNode = this.ctx.createMediaStreamSource(this.mediaStream);
+    this.zeroGainNode = this.ctx.createGain();
+    this.zeroGainNode.gain.value = 0;
+
+    const handleFloatChunk = (float32Data) => {
+      if (!this.isCapturing) return;
+      const pcm16 = downsampleToInt16(float32Data, this.ctx.sampleRate, TARGET_INPUT_RATE);
+      const rms = computeRms(pcm16);
+      const bytes = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
+      this.onPcmChunk({ pcm16, bytes, rms, sampleRate: TARGET_INPUT_RATE });
+    };
+
+    // AudioWorklet を優先利用し、非対応・読み込み失敗時は ScriptProcessorNode にフォールバック
+    if (this.ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+      try {
+        if (!this.workletLoaded) {
+          await this.ctx.audioWorklet.addModule('./pcm-worklet.js');
+          this.workletLoaded = true;
+        }
+        const workletNode = new AudioWorkletNode(this.ctx, 'pcm-capture-processor');
+        workletNode.port.onmessage = (event) => {
+          if (event.data instanceof Float32Array) {
+            handleFloatChunk(event.data);
+          }
+        };
+        this.processorNode = workletNode;
+      } catch (_err) {
+        this._setupScriptProcessor(handleFloatChunk);
+      }
+    } else {
+      this._setupScriptProcessor(handleFloatChunk);
+    }
+
+    this.sourceNode.connect(this.processorNode);
+    this.processorNode.connect(this.zeroGainNode);
+    this.zeroGainNode.connect(this.ctx.destination);
+  }
+
+  _setupScriptProcessor(handleFloatChunk) {
+    const bufferSize = 2048;
+    const node = this.ctx.createScriptProcessor(bufferSize, 1, 1);
+    node.onaudioprocess = (event) => {
+      const input = event.inputBuffer.getChannelData(0);
+      // バッファ再利用に備えてコピー
+      handleFloatChunk(new Float32Array(input));
+    };
+    this.processorNode = node;
+  }
+
+  async startCapture() {
+    await this.ensureMicrophone();
+    this.isCapturing = true;
+  }
+
+  stopCapture() {
+    this.isCapturing = false;
+  }
+
+  /**
+   * マイクのハードウェアリソースを完全解放（アイドル自動休止時など）
+   */
+  releaseMicrophone() {
+    this.isCapturing = false;
+    if (this.processorNode) {
+      try {
+        this.processorNode.disconnect();
+      } catch (_e) {
+        // ignore
+      }
+      this.processorNode = null;
+    }
+    if (this.sourceNode) {
+      try {
+        this.sourceNode.disconnect();
+      } catch (_e) {
+        // ignore
+      }
+      this.sourceNode = null;
+    }
+    if (this.zeroGainNode) {
+      try {
+        this.zeroGainNode.disconnect();
+      } catch (_e) {
+        // ignore
+      }
+      this.zeroGainNode = null;
+    }
+    if (this.mediaStream) {
+      for (const track of this.mediaStream.getTracks()) {
+        track.stop();
+      }
+      this.mediaStream = null;
+    }
+  }
+
+  /**
+   * 24kHz Int16 LE PCM（Uint8Array）を再生キューへ追加し、途切れなく再生する
+   */
+  async enqueuePcm24k(pcmBytes, sampleRate = OUTPUT_PCM_RATE) {
+    if (!pcmBytes || pcmBytes.byteLength < 2) return;
+    await this.unlock();
+
+    // 2バイト境界に揃えて Int16 Little-Endian として Float32 に変換
+    const sampleCount = Math.floor(pcmBytes.byteLength / 2);
+    const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, sampleCount * 2);
+    const float32 = new Float32Array(sampleCount);
+    for (let i = 0; i < sampleCount; i += 1) {
+      float32[i] = view.getInt16(i * 2, true) / 32768;
+    }
+
+    const audioBuffer = this.ctx.createBuffer(1, sampleCount, sampleRate);
+    audioBuffer.copyToChannel(float32, 0);
+
+    const source = this.ctx.createBufferSource();
+    source.buffer = audioBuffer;
+    source.connect(this.ctx.destination);
+
+    const now = this.ctx.currentTime;
+    const startAt = Math.max(now + 0.02, this.nextPlayTime);
+    this.nextPlayTime = startAt + audioBuffer.duration;
+
+    if (this.echoGuardTimer) {
+      clearTimeout(this.echoGuardTimer);
+      this.echoGuardTimer = null;
+    }
+
+    this.activeSources.add(source);
+    this._updatePlaybackFlags(true, true);
+
+    source.onended = () => {
+      this.activeSources.delete(source);
+      if (this.activeSources.size === 0) {
+        this.nextPlayTime = 0;
+        // 再生終了直後の残響をマイクが拾わないよう短時間ミュートを維持する
+        this._updatePlaybackFlags(false, true);
+        this.echoGuardTimer = setTimeout(() => {
+          this.echoGuardTimer = null;
+          if (this.activeSources.size === 0) {
+            this._updatePlaybackFlags(false, false);
+          }
+        }, ECHO_GUARD_MS);
+      }
+    };
+
+    source.start(startAt);
+  }
+
+  /**
+   * 保存済み PCM バッファ（会話履歴の「もう一度再生」用）を再生する
+   */
+  async replayPcm24k(pcmBytes) {
+    this.stopPlayback();
+    await this.enqueuePcm24k(pcmBytes, OUTPUT_PCM_RATE);
+  }
+
+  /**
+   * 再生中の音声を即座に停止（ユーザーが手動ボタンを押した際の割り込みなど）
+   */
+  stopPlayback() {
+    if (this.echoGuardTimer) {
+      clearTimeout(this.echoGuardTimer);
+      this.echoGuardTimer = null;
+    }
+    for (const source of this.activeSources) {
+      try {
+        source.onended = null;
+        source.stop();
+      } catch (_e) {
+        // ignore
+      }
+    }
+    this.activeSources.clear();
+    this.nextPlayTime = 0;
+    this._updatePlaybackFlags(false, false);
+  }
+
+  _updatePlaybackFlags(isPlaying, isEchoGuarded) {
+    const changed = this.isPlaying !== isPlaying || this.isEchoGuarded !== isEchoGuarded;
+    this.isPlaying = isPlaying;
+    this.isEchoGuarded = isEchoGuarded;
+    if (changed) {
+      this.onPlaybackStateChange({ isPlaying, isEchoGuarded });
+    }
+  }
+}

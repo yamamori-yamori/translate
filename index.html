@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss://generativelanguage.googleapis.com; media-src 'self' blob:; img-src 'self' data:; base-uri 'none'; form-action 'none';">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Live Translator</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <!-- 縦画面時の簡易案内（横画面を基本とするが縦でも操作自体は可能） -->
+  <div id="portrait-banner" class="portrait-banner" role="status" hidden>
+    横画面（ランドスケープ）での利用を推奨します
+  </div>
+
+  <!-- エラー・クォータ上限通知バー -->
+  <div id="alert-banner" class="alert-banner" role="alert" hidden>
+    <span id="alert-text" class="alert-text"></span>
+    <button id="alert-close-btn" class="alert-close-btn" type="button" aria-label="閉じる">✕</button>
+  </div>
+
+  <!-- メイン：横画面・左右2分割レイアウト -->
+  <main class="app-grid" id="app-grid">
+    <!-- 左ペイン：相手側（デフォルト：ベトナム語） -->
+    <section class="pane pane-left" id="pane-left" aria-label="相手側エリア">
+      <header class="pane-header">
+        <label class="sr-only" for="lang-left">相手側の言語</label>
+        <select id="lang-left" class="lang-select" aria-label="相手側の言語"></select>
+        <span id="badge-left" class="pane-badge" aria-live="polite"></span>
+      </header>
+
+      <div class="transcript-area" id="history-left" aria-live="polite">
+        <div class="empty-state" id="empty-left">
+          <p class="empty-main" id="empty-left-main">Nhấn giữ nút bên dưới để nói</p>
+          <p class="empty-sub">下のボタンを長押しして話す</p>
+        </div>
+      </div>
+
+      <footer class="pane-footer">
+        <button
+          id="ptt-left"
+          class="ptt-btn ptt-btn-left"
+          type="button"
+          aria-label="相手側：長押しして話す"
+        >
+          <span class="ptt-icon" aria-hidden="true">🎤</span>
+          <span class="ptt-label" id="ptt-left-label">Nhấn giữ để nói</span>
+          <span class="ptt-sub" id="ptt-left-sub">長押しして話す</span>
+        </button>
+      </footer>
+    </section>
+
+    <!-- 中央：細い仕切り＋最小限コントロール -->
+    <aside class="center-bar" aria-label="共通コントロール">
+      <div class="status-block" id="status-block" title="接続状態">
+        <span class="status-dot" id="status-dot" data-state="idle"></span>
+        <span class="status-label" id="status-label">待機</span>
+      </div>
+
+      <button
+        id="auto-mode-btn"
+        class="auto-btn"
+        type="button"
+        aria-pressed="false"
+        title="自動話者判定 ON/OFF"
+      >
+        <span class="auto-btn-title">自動</span>
+        <span class="auto-btn-state" id="auto-mode-state">OFF</span>
+      </button>
+
+      <div class="mic-meter" aria-hidden="true" title="マイク音量">
+        <div class="mic-meter-fill" id="mic-meter-fill"></div>
+      </div>
+    </aside>
+
+    <!-- 右ペイン：自分側（デフォルト：日本語） -->
+    <section class="pane pane-right" id="pane-right" aria-label="自分側エリア">
+      <header class="pane-header">
+        <label class="sr-only" for="lang-right">自分側の言語</label>
+        <select id="lang-right" class="lang-select" aria-label="自分側の言語"></select>
+        <div class="owner-actions">
+          <button id="clear-history-btn" class="icon-btn" type="button" title="会話履歴を消去" aria-label="会話履歴を消去">🗑</button>
+          <button id="settings-btn" class="icon-btn" type="button" title="設定・APIキー" aria-label="設定・APIキー">⚙</button>
+        </div>
+      </header>
+
+      <div class="transcript-area" id="history-right" aria-live="polite">
+        <div class="empty-state" id="empty-right">
+          <p class="empty-main">下のボタンを長押しして話す</p>
+          <p class="empty-sub">または中央の「自動」をON</p>
+        </div>
+      </div>
+
+      <footer class="pane-footer">
+        <button
+          id="ptt-right"
+          class="ptt-btn ptt-btn-right"
+          type="button"
+          aria-label="自分側：長押しして話す"
+        >
+          <span class="ptt-icon" aria-hidden="true">🎤</span>
+          <span class="ptt-label" id="ptt-right-label">長押しして話す</span>
+          <span class="ptt-sub" id="ptt-right-sub">押している間だけ録音</span>
+        </button>
+      </footer>
+    </section>
+  </main>
+
+  <!-- 設定・APIキーモーダル（自分側の⚙ボタンからのみ開く） -->
+  <div id="settings-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="settings-title" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="settings-title">設定</h2>
+        <button id="settings-close-btn" class="icon-btn" type="button" aria-label="閉じる">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="form-group">
+          <label for="api-key-input" class="form-label">Gemini API キー</label>
+          <div class="input-row">
+            <input
+              id="api-key-input"
+              class="text-input"
+              type="password"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              placeholder="AIza..."
+            >
+            <button id="toggle-key-vis-btn" class="small-btn" type="button" aria-label="表示切替">表示</button>
+          </div>
+          <p class="help-text">
+            キーはこのブラウザの <code>localStorage</code> にのみ保存され、外部サーバーへ保存されることはありません。
+          </p>
+        </div>
+
+        <div class="privacy-box">
+          <strong>プライバシーに関する注意（無料枠）</strong>
+          <p>
+            Gemini API の無料枠を利用する場合、送信した音声やテキストは Google の製品改善・モデル品質向上に利用されます。
+            クレジットカード番号、パスポート番号、暗証番号、住所などの機微な個人情報は発話しないでください。
+          </p>
+          <label class="checkbox-row">
+            <input id="privacy-ack-checkbox" type="checkbox">
+            <span>上記を理解したうえで利用する</span>
+          </label>
+        </div>
+
+        <div class="btn-row">
+          <button id="save-key-btn" class="primary-btn" type="button">保存</button>
+          <button id="test-key-btn" class="secondary-btn" type="button">接続テスト</button>
+          <button id="delete-key-btn" class="danger-btn" type="button">キーを削除</button>
+        </div>
+        <p id="key-test-status" class="test-status" aria-live="polite"></p>
+
+        <hr class="divider">
+
+        <div class="toggle-list">
+          <label class="checkbox-row">
+            <input id="autoplay-checkbox" type="checkbox" checked>
+            <span>翻訳音声を自動再生する</span>
+          </label>
+          <label class="checkbox-row">
+            <input id="rotate-left-checkbox" type="checkbox">
+            <span>相手側（左）を180度回転して表示する（任意）</span>
+          </label>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

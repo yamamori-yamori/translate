@@ -1,0 +1,1145 @@
+/**
+ * Live Translator メインアプリケーション
+ * - 横画面・左右2分割（左＝相手側・デフォルトベトナム語 / 右＝自分側・デフォルト日本語）
+ * - 大きな Push-to-Talk ボタン（押している間だけ録音、最優先で方向確定）
+ * - 自動話者判定モード ON/OFF（クライアント側簡易VADで無音送信を抑制）
+ * - 再生中のマイク自動ミュート（エコー・無限ループ防止）
+ * - 会話履歴（二カ国語表示：訳文を大きく・原文を小さく、音声再再生、全消去）
+ * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
+ */
+
+import { AudioEngine, concatUint8Arrays } from './audio.js';
+import {
+  ALL_LANGUAGES,
+  PINNED_LANGUAGES,
+  findLanguage,
+  getPttLabel,
+  guessLanguageSide,
+} from './languages.js';
+import { GeminiLiveClient } from './live-client.js';
+
+// ストレージキー
+const STORAGE_KEYS = {
+  apiKey: 'live_translator_gemini_api_key',
+  privacyAck: 'live_translator_privacy_ack',
+  leftLang: 'live_translator_lang_left',
+  rightLang: 'live_translator_lang_right',
+  rotateLeft: 'live_translator_rotate_left',
+  autoplay: 'live_translator_autoplay',
+  history: 'live_translator_history_v1',
+};
+
+// 節約・安定性パラメータ
+const IDLE_TIMEOUT_MS = 60_000; // 60秒無操作・無音で自動休止（無料枠・バッテリー節約）
+const MAX_AUDIO_HISTORY = 25;   // 再再生用PCMを保持する最大ターン数
+const MAX_TEXT_HISTORY = 80;    // 画面保持する最大テキスト履歴数
+const MAX_RECONNECT_ATTEMPTS = 3;
+
+// 自動モード用クライアント側VADしきい値
+const VAD_RMS_THRESHOLD = 0.018;
+const VAD_SILENCE_END_MS = 1000;
+const VAD_PREROLL_CHUNKS = 3; // 話し始めの頭切れ防止（約250-350ms）
+
+const STATUS_LABELS = {
+  idle: '待機',
+  connecting: '接続中',
+  ready: '待機中',
+  recording: '録音中',
+  listening: '聞取中',
+  translating: '翻訳中',
+  playing: '再生中',
+  reconnecting: '再接続',
+  offline: '圏外',
+  quota: '上限',
+  error: 'エラー',
+};
+
+// DOM参照
+const el = {
+  portraitBanner: document.getElementById('portrait-banner'),
+  alertBanner: document.getElementById('alert-banner'),
+  alertText: document.getElementById('alert-text'),
+  alertCloseBtn: document.getElementById('alert-close-btn'),
+
+  paneLeft: document.getElementById('pane-left'),
+  paneRight: document.getElementById('pane-right'),
+  langLeft: document.getElementById('lang-left'),
+  langRight: document.getElementById('lang-right'),
+  badgeLeft: document.getElementById('badge-left'),
+  historyLeft: document.getElementById('history-left'),
+  historyRight: document.getElementById('history-right'),
+  emptyLeft: document.getElementById('empty-left'),
+  emptyLeftMain: document.getElementById('empty-left-main'),
+  emptyRight: document.getElementById('empty-right'),
+
+  pttLeft: document.getElementById('ptt-left'),
+  pttLeftLabel: document.getElementById('ptt-left-label'),
+  pttRight: document.getElementById('ptt-right'),
+  pttRightLabel: document.getElementById('ptt-right-label'),
+
+  statusDot: document.getElementById('status-dot'),
+  statusLabel: document.getElementById('status-label'),
+  autoModeBtn: document.getElementById('auto-mode-btn'),
+  autoModeState: document.getElementById('auto-mode-state'),
+  micMeterFill: document.getElementById('mic-meter-fill'),
+
+  clearHistoryBtn: document.getElementById('clear-history-btn'),
+  settingsBtn: document.getElementById('settings-btn'),
+  settingsModal: document.getElementById('settings-modal'),
+  settingsCloseBtn: document.getElementById('settings-close-btn'),
+  apiKeyInput: document.getElementById('api-key-input'),
+  toggleKeyVisBtn: document.getElementById('toggle-key-vis-btn'),
+  privacyAckCheckbox: document.getElementById('privacy-ack-checkbox'),
+  saveKeyBtn: document.getElementById('save-key-btn'),
+  testKeyBtn: document.getElementById('test-key-btn'),
+  deleteKeyBtn: document.getElementById('delete-key-btn'),
+  keyTestStatus: document.getElementById('key-test-status'),
+  autoplayCheckbox: document.getElementById('autoplay-checkbox'),
+  rotateLeftCheckbox: document.getElementById('rotate-left-checkbox'),
+};
+
+// アプリ状態
+const state = {
+  apiKey: localStorage.getItem(STORAGE_KEYS.apiKey) || '',
+  privacyAck: localStorage.getItem(STORAGE_KEYS.privacyAck) === '1',
+  leftLang: localStorage.getItem(STORAGE_KEYS.leftLang) || 'vi',
+  rightLang: localStorage.getItem(STORAGE_KEYS.rightLang) || 'ja',
+  rotateLeft: localStorage.getItem(STORAGE_KEYS.rotateLeft) === '1',
+  autoplay: localStorage.getItem(STORAGE_KEYS.autoplay) !== '0',
+
+  autoMode: false,
+  pttSide: null, // 'left' | 'right' | null
+  lastSpeakerSide: null,
+  status: 'idle',
+
+  // 進行中のターン（ストリーミング表示用）
+  currentTurn: null,
+  // 確定済み会話履歴
+  history: [],
+  // メモリ上の再再生PCMバッファ（id -> Uint8Array）
+  audioBuffers: new Map(),
+
+  // 自動モードVAD状態
+  vadSpeaking: false,
+  vadLastVoiceAt: 0,
+  vadPreRoll: [],
+
+  // タイマー・再接続・WakeLock
+  idleTimerId: null,
+  reconnectTimerId: null,
+  reconnectAttempts: 0,
+  wakeLock: null,
+  needsReconnectOnTurnEnd: false,
+};
+
+// オーディオ & Live API クライアント初期化
+const audio = new AudioEngine({
+  onPcmChunk: handleMicPcmChunk,
+  onPlaybackStateChange: handlePlaybackStateChange,
+});
+
+const liveClient = new GeminiLiveClient({
+  onStateChange: handleLiveStateChange,
+  onInputTranscript: handleInputTranscript,
+  onOutputTranscript: handleOutputTranscript,
+  onAudioChunk: handleOutputAudioChunk,
+  onTurnComplete: handleTurnComplete,
+  onGoAway: () => {
+    state.needsReconnectOnTurnEnd = true;
+  },
+  onError: (err) => {
+    setStatus('error');
+    showAlert(err.message);
+  },
+  onClose: handleLiveClose,
+});
+
+// ============================================================================
+// 初期化
+// ============================================================================
+function init() {
+  populateLanguageSelect(el.langLeft, state.leftLang);
+  populateLanguageSelect(el.langRight, state.rightLang);
+  updateLanguageLabels();
+  applyRotationSetting();
+  loadSavedHistory();
+  renderHistory();
+  syncSettingsForm();
+  bindEvents();
+  checkOrientationBanner();
+
+  // 初回起動時（APIキー未保存）は設定モーダルを表示
+  if (!state.apiKey) {
+    openSettingsModal();
+  }
+}
+
+function populateLanguageSelect(selectEl, selectedCode) {
+  selectEl.textContent = '';
+
+  const pinnedGroup = document.createElement('optgroup');
+  pinnedGroup.label = 'よく使う言語';
+  for (const lang of PINNED_LANGUAGES) {
+    pinnedGroup.appendChild(createLangOption(lang));
+  }
+  selectEl.appendChild(pinnedGroup);
+
+  const pinnedCodes = new Set(PINNED_LANGUAGES.map((l) => l.code));
+  const otherGroup = document.createElement('optgroup');
+  otherGroup.label = 'その他の言語';
+  for (const lang of ALL_LANGUAGES) {
+    if (!pinnedCodes.has(lang.code)) {
+      otherGroup.appendChild(createLangOption(lang));
+    }
+  }
+  selectEl.appendChild(otherGroup);
+
+  selectEl.value = selectedCode;
+}
+
+function createLangOption(lang) {
+  const opt = document.createElement('option');
+  opt.value = lang.code;
+  opt.textContent =
+    lang.nativeName === lang.jaName
+      ? lang.nativeName
+      : `${lang.nativeName} (${lang.jaName})`;
+  return opt;
+}
+
+function updateLanguageLabels() {
+  const leftLabel = getPttLabel(state.leftLang);
+  const rightLabel = getPttLabel(state.rightLang);
+  el.pttLeftLabel.textContent = leftLabel;
+  el.pttRightLabel.textContent = rightLabel;
+  el.emptyLeftMain.textContent = leftLabel;
+}
+
+function applyRotationSetting() {
+  el.paneLeft.classList.toggle('is-rotated', state.rotateLeft);
+}
+
+function syncSettingsForm() {
+  el.apiKeyInput.value = state.apiKey;
+  el.privacyAckCheckbox.checked = state.privacyAck;
+  el.autoplayCheckbox.checked = state.autoplay;
+  el.rotateLeftCheckbox.checked = state.rotateLeft;
+}
+
+// ============================================================================
+// イベント登録
+// ============================================================================
+function bindEvents() {
+  // 言語選択
+  el.langLeft.addEventListener('change', () => {
+    state.leftLang = el.langLeft.value;
+    localStorage.setItem(STORAGE_KEYS.leftLang, state.leftLang);
+    updateLanguageLabels();
+    onLanguageChanged();
+  });
+
+  el.langRight.addEventListener('change', () => {
+    state.rightLang = el.langRight.value;
+    localStorage.setItem(STORAGE_KEYS.rightLang, state.rightLang);
+    updateLanguageLabels();
+    onLanguageChanged();
+  });
+
+  // Push-to-Talk（左＝相手側、右＝自分側）
+  bindPttButton(el.pttLeft, 'left');
+  bindPttButton(el.pttRight, 'right');
+
+  // 自動話者判定モード ON/OFF
+  el.autoModeBtn.addEventListener('click', toggleAutoMode);
+
+  // 履歴消去・設定モーダル（自分側のみ）
+  el.clearHistoryBtn.addEventListener('click', () => {
+    if (state.history.length === 0 && !state.currentTurn) return;
+    if (window.confirm('会話履歴をすべて消去しますか？')) {
+      clearHistory();
+    }
+  });
+
+  el.settingsBtn.addEventListener('click', openSettingsModal);
+  el.settingsCloseBtn.addEventListener('click', closeSettingsModal);
+  el.settingsModal.addEventListener('click', (e) => {
+    if (e.target === el.settingsModal) closeSettingsModal();
+  });
+
+  // APIキー表示切替・保存・接続テスト・削除
+  el.toggleKeyVisBtn.addEventListener('click', () => {
+    const isHidden = el.apiKeyInput.type === 'password';
+    el.apiKeyInput.type = isHidden ? 'text' : 'password';
+    el.toggleKeyVisBtn.textContent = isHidden ? '隠す' : '表示';
+  });
+
+  el.saveKeyBtn.addEventListener('click', saveApiKeyFromModal);
+  el.testKeyBtn.addEventListener('click', testApiKeyFromModal);
+  el.deleteKeyBtn.addEventListener('click', deleteApiKeyFromModal);
+
+  el.autoplayCheckbox.addEventListener('change', () => {
+    state.autoplay = el.autoplayCheckbox.checked;
+    localStorage.setItem(STORAGE_KEYS.autoplay, state.autoplay ? '1' : '0');
+  });
+
+  el.rotateLeftCheckbox.addEventListener('change', () => {
+    state.rotateLeft = el.rotateLeftCheckbox.checked;
+    localStorage.setItem(STORAGE_KEYS.rotateLeft, state.rotateLeft ? '1' : '0');
+    applyRotationSetting();
+  });
+
+  el.alertCloseBtn.addEventListener('click', hideAlert);
+
+  // 画面向き・ネットワーク復帰・バックグラウンド復帰
+  window.addEventListener('resize', checkOrientationBanner);
+  window.addEventListener('orientationchange', checkOrientationBanner);
+
+  window.addEventListener('offline', () => {
+    setStatus('offline');
+    showAlert('オフラインになりました。電波が回復すると自動復帰します。');
+  });
+
+  window.addEventListener('online', () => {
+    hideAlert();
+    if (state.autoMode) {
+      startAutoSession().catch((err) => showAlert(err.message));
+    } else {
+      setStatus('idle');
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      if (state.autoMode && !liveClient.connected && navigator.onLine) {
+        startAutoSession().catch((err) => showAlert(err.message));
+      }
+      if (state.autoMode) {
+        requestWakeLock();
+      }
+    }
+  });
+}
+
+function bindPttButton(buttonEl, side) {
+  // iOS Safari 等で長押しコンテキストメニューが出ないように抑制
+  buttonEl.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  buttonEl.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    if (e.button !== undefined && e.button !== 0) return;
+    if (state.pttSide && state.pttSide !== side) return;
+    try {
+      buttonEl.setPointerCapture(e.pointerId);
+    } catch (_err) {
+      // ignore
+    }
+    startPushToTalk(side);
+  });
+
+  const endHandler = (e) => {
+    if (state.pttSide !== side) return;
+    e.preventDefault();
+    stopPushToTalk(side);
+  };
+
+  buttonEl.addEventListener('pointerup', endHandler);
+  buttonEl.addEventListener('pointercancel', endHandler);
+  buttonEl.addEventListener('lostpointercapture', endHandler);
+}
+
+// ============================================================================
+// Push-to-Talk（手動：最優先で方向確定）
+// ============================================================================
+async function startPushToTalk(side) {
+  if (!ensureApiKeyReady()) return;
+
+  hideAlert();
+  clearIdleTimer();
+  cancelReconnectTimer();
+
+  // 再生中なら即座に停止して話し始められるようにする
+  audio.stopPlayback();
+
+  // もし直前の未完了ターンがあれば確定しておく
+  finalizeCurrentTurnIfNeeded();
+
+  state.pttSide = side;
+  state.vadSpeaking = false;
+  state.vadPreRoll = [];
+
+  const targetLang = side === 'left' ? state.rightLang : state.leftLang;
+  const sourceLang = side === 'left' ? state.leftLang : state.rightLang;
+
+  updatePttUi(side, true);
+  setStatus('recording');
+
+  // 新規ターンを作成
+  state.currentTurn = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    speaker: side,
+    sourceLang,
+    targetLang,
+    sourceText: '',
+    targetText: '',
+    audioChunks: [],
+    hasOutputTranscript: false,
+    timestamp: Date.now(),
+  };
+  renderHistory();
+
+  try {
+    // ユーザー操作内で AudioContext をアンロックしマイク取得
+    await audio.startCapture();
+    await requestWakeLock();
+
+    // 手動ボタンは対象言語が確定しているため `mode: 'single'` + `targetLanguageCode` で接続
+    // 接続確立までの冒頭音声は liveClient 内部バッファに保持され setupComplete 後に即送信される
+    liveClient
+      .connect({
+        apiKey: state.apiKey,
+        mode: 'single',
+        targetLanguageCode: targetLang,
+      })
+      .catch((err) => {
+        if (state.pttSide === side) {
+          stopPushToTalk(side, { abort: true });
+        }
+        setStatus('error');
+        showAlert(err.message || 'APIへの接続に失敗しました。');
+      });
+  } catch (err) {
+    stopPushToTalk(side, { abort: true });
+    setStatus('error');
+    showAlert(err.message || 'マイクの起動に失敗しました。');
+  }
+}
+
+function stopPushToTalk(side, { abort = false } = {}) {
+  if (state.pttSide !== side) return;
+  state.pttSide = null;
+  updatePttUi(side, false);
+  updateMicMeter(0);
+
+  if (abort) {
+    if (!state.autoMode) {
+      audio.stopCapture();
+    }
+    state.currentTurn = null;
+    renderHistory();
+    return;
+  }
+
+  // 自動モードOFFなら録音停止、ONなら再生終了後に自動待機へ戻る
+  if (!state.autoMode) {
+    audio.stopCapture();
+  }
+
+  // サーバーへ発話終了を通知して翻訳を確定させる
+  liveClient.sendAudioStreamEnd();
+  setStatus('translating');
+  resetIdleTimer();
+}
+
+function updatePttUi(side, recording) {
+  const btn = side === 'left' ? el.pttLeft : el.pttRight;
+  const pane = side === 'left' ? el.paneLeft : el.paneRight;
+  btn.classList.toggle('is-recording', recording);
+  pane.classList.toggle('is-active', recording);
+}
+
+// ============================================================================
+// 自動話者判定モード ON/OFF
+// ============================================================================
+async function toggleAutoMode() {
+  if (state.autoMode) {
+    disableAutoMode({ disconnect: true });
+    return;
+  }
+
+  if (!ensureApiKeyReady()) return;
+
+  hideAlert();
+  state.autoMode = true;
+  state.reconnectAttempts = 0;
+  updateAutoModeUi();
+
+  try {
+    await audio.startCapture();
+    await requestWakeLock();
+    await startAutoSession();
+    resetIdleTimer();
+  } catch (err) {
+    disableAutoMode({ disconnect: true });
+    setStatus('error');
+    showAlert(err.message || '自動モードの開始に失敗しました。');
+  }
+}
+
+async function startAutoSession() {
+  if (!state.autoMode) return;
+  const leftLangInfo = findLanguage(state.leftLang);
+  const rightLangInfo = findLanguage(state.rightLang);
+
+  state.vadSpeaking = false;
+  state.vadPreRoll = [];
+
+  await liveClient.connect({
+    apiKey: state.apiKey,
+    mode: 'auto',
+    leftLangCode: state.leftLang,
+    rightLangCode: state.rightLang,
+    leftLangName: leftLangInfo.nativeName,
+    rightLangName: rightLangInfo.nativeName,
+  });
+
+  if (state.autoMode && !state.pttSide) {
+    setStatus('listening');
+  }
+}
+
+function disableAutoMode({ disconnect = false } = {}) {
+  state.autoMode = false;
+  state.vadSpeaking = false;
+  state.vadPreRoll = [];
+  cancelReconnectTimer();
+  updateAutoModeUi();
+  updateMicMeter(0);
+
+  if (!state.pttSide) {
+    audio.stopCapture();
+    releaseWakeLock();
+  }
+
+  if (disconnect) {
+    liveClient.disconnect();
+    audio.releaseMicrophone();
+  }
+}
+
+function updateAutoModeUi() {
+  el.autoModeBtn.setAttribute('aria-pressed', state.autoMode ? 'true' : 'false');
+  el.autoModeState.textContent = state.autoMode ? 'ON' : 'OFF';
+}
+
+function onLanguageChanged() {
+  // 言語が変わったら既存セッションを切って次回発話または自動モードで新しい設定を使う
+  liveClient.disconnect();
+  if (state.autoMode) {
+    startAutoSession().catch((err) => {
+      disableAutoMode({ disconnect: true });
+      showAlert(err.message);
+    });
+  }
+}
+
+// ============================================================================
+// マイクPCM入力処理（Push-to-Talk & 自動VAD & エコーミュート）
+// ============================================================================
+function handleMicPcmChunk({ bytes, rms }) {
+  // 翻訳音声の再生中＋残響ガード中はマイク送信を完全停止（エコー・無限ループ防止）
+  if (audio.isPlaying || audio.isEchoGuarded) {
+    updateMicMeter(0);
+    return;
+  }
+
+  // 音量メータ更新（視覚フィードバック）
+  const level = Math.min(100, Math.round(rms * 550));
+  updateMicMeter(level);
+
+  // 1) Push-to-Talk 押下中：無条件でそのままストリーミング送信
+  if (state.pttSide) {
+    liveClient.sendAudioPcm16(bytes);
+    return;
+  }
+
+  // 2) 自動話者判定モード ON：クライアント側VADで発話区間のみ送信（無料枠節約）
+  if (state.autoMode && liveClient.connected) {
+    const now = Date.now();
+    if (rms >= VAD_RMS_THRESHOLD) {
+      if (!state.vadSpeaking) {
+        state.vadSpeaking = true;
+        setStatus('recording');
+        resetIdleTimer();
+        // 先行プリロールを送って語頭の欠けを防止
+        for (const preChunk of state.vadPreRoll) {
+          liveClient.sendAudioPcm16(preChunk);
+        }
+        state.vadPreRoll = [];
+      }
+      state.vadLastVoiceAt = now;
+      liveClient.sendAudioPcm16(bytes);
+    } else if (state.vadSpeaking) {
+      // 無音確定までは継続送信
+      liveClient.sendAudioPcm16(bytes);
+      if (now - state.vadLastVoiceAt >= VAD_SILENCE_END_MS) {
+        state.vadSpeaking = false;
+        liveClient.sendAudioStreamEnd();
+        setStatus('translating');
+        resetIdleTimer();
+      }
+    } else {
+      // 待機中はリングバッファに最新数チャンクのみ保持（サーバーへ送らない）
+      state.vadPreRoll.push(bytes);
+      if (state.vadPreRoll.length > VAD_PREROLL_CHUNKS) {
+        state.vadPreRoll.shift();
+      }
+    }
+  }
+}
+
+function handlePlaybackStateChange({ isPlaying, isEchoGuarded }) {
+  if (isPlaying) {
+    setStatus('playing');
+  } else if (!isEchoGuarded) {
+    // 再生と残響ガードが終了
+    if (state.pttSide) {
+      setStatus('recording');
+    } else if (state.autoMode) {
+      // 手動PTTで単方向セッションに切り替わっていた場合、自動モード用セッションへ戻す
+      if (liveClient.sessionMode !== 'auto') {
+        startAutoSession().catch((err) => showAlert(err.message));
+      } else {
+        setStatus('listening');
+      }
+    } else if (liveClient.connected) {
+      setStatus('ready');
+    } else {
+      setStatus('idle');
+    }
+  }
+}
+
+// ============================================================================
+// Live API レスポンス処理
+// ============================================================================
+function ensureActiveTurnForAuto() {
+  if (!state.currentTurn) {
+    // 自動モードで話者が未確定のターンを作成（文字起こし受信時に言語判定で確定する）
+    const fallbackSpeaker = state.lastSpeakerSide === 'right' ? 'left' : 'right';
+    state.currentTurn = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      speaker: fallbackSpeaker,
+      speakerGuessed: true,
+      sourceLang: fallbackSpeaker === 'left' ? state.leftLang : state.rightLang,
+      targetLang: fallbackSpeaker === 'left' ? state.rightLang : state.leftLang,
+      sourceText: '',
+      targetText: '',
+      audioChunks: [],
+      hasOutputTranscript: false,
+      timestamp: Date.now(),
+    };
+  }
+}
+
+function handleInputTranscript(textChunk) {
+  ensureActiveTurnForAuto();
+  state.currentTurn.sourceText += textChunk;
+
+  // 自動モード時は原文の文字種から話者側を判定して反映
+  if (state.currentTurn.speakerGuessed) {
+    const guessed = guessLanguageSide(
+      state.currentTurn.sourceText,
+      state.leftLang,
+      state.rightLang
+    );
+    if (guessed) {
+      state.currentTurn.speaker = guessed;
+      state.currentTurn.sourceLang = guessed === 'left' ? state.leftLang : state.rightLang;
+      state.currentTurn.targetLang = guessed === 'left' ? state.rightLang : state.leftLang;
+    }
+  }
+
+  resetIdleTimer();
+  renderHistory();
+}
+
+function handleOutputTranscript(textChunk, { isPartText = false } = {}) {
+  ensureActiveTurnForAuto();
+
+  // outputTranscription と modelTurn.parts[].text の両方を受信するケースでの重複追記を防ぐ
+  if (isPartText && state.currentTurn.hasOutputTranscript) {
+    return;
+  }
+  if (!isPartText) {
+    state.currentTurn.hasOutputTranscript = true;
+  }
+
+  state.currentTurn.targetText += textChunk;
+
+  // 原文が未到着または判定不能な場合、訳文側から逆算して話者を推定
+  if (state.currentTurn.speakerGuessed) {
+    const targetSide = guessLanguageSide(
+      state.currentTurn.targetText,
+      state.leftLang,
+      state.rightLang
+    );
+    if (targetSide) {
+      const speaker = targetSide === 'left' ? 'right' : 'left';
+      state.currentTurn.speaker = speaker;
+      state.currentTurn.sourceLang = speaker === 'left' ? state.leftLang : state.rightLang;
+      state.currentTurn.targetLang = speaker === 'left' ? state.rightLang : state.leftLang;
+    }
+  }
+
+  resetIdleTimer();
+  renderHistory();
+}
+
+function handleOutputAudioChunk({ pcmBytes, sampleRate }) {
+  ensureActiveTurnForAuto();
+  state.currentTurn.audioChunks.push(pcmBytes);
+
+  if (state.autoplay) {
+    audio.enqueuePcm24k(pcmBytes, sampleRate).catch((err) => {
+      console.warn('[Audio] 再生エラー:', err);
+    });
+  }
+}
+
+function handleTurnComplete() {
+  finalizeCurrentTurnIfNeeded();
+
+  // サーバーから goAway（セッション時間上限間近）を受けていたらターン区切りで張り替え
+  if (state.needsReconnectOnTurnEnd) {
+    state.needsReconnectOnTurnEnd = false;
+    liveClient.disconnect({ silent: true });
+    if (state.autoMode) {
+      startAutoSession().catch((err) => showAlert(err.message));
+    }
+  } else if (state.autoMode && !audio.isPlaying && !audio.isEchoGuarded && !state.pttSide) {
+    if (liveClient.sessionMode !== 'auto') {
+      startAutoSession().catch((err) => showAlert(err.message));
+    } else {
+      setStatus('listening');
+    }
+  } else if (!audio.isPlaying && !state.pttSide) {
+    setStatus('ready');
+  }
+
+  resetIdleTimer();
+}
+
+function finalizeCurrentTurnIfNeeded() {
+  const turn = state.currentTurn;
+  if (!turn) return;
+
+  const sourceText = turn.sourceText.trim();
+  const targetText = turn.targetText.trim();
+  const hasAudio = turn.audioChunks.length > 0;
+
+  state.currentTurn = null;
+
+  // 空・ノイズのみのターンは無視
+  if (!sourceText && !targetText && !hasAudio) {
+    renderHistory();
+    return;
+  }
+
+  if (hasAudio) {
+    const mergedPcm = concatUint8Arrays(turn.audioChunks);
+    state.audioBuffers.set(turn.id, mergedPcm);
+    pruneAudioBuffers();
+  }
+
+  state.lastSpeakerSide = turn.speaker;
+  state.history.push({
+    id: turn.id,
+    speaker: turn.speaker,
+    sourceLang: turn.sourceLang,
+    targetLang: turn.targetLang,
+    sourceText,
+    targetText,
+    hasAudio,
+    timestamp: turn.timestamp,
+  });
+
+  if (state.history.length > MAX_TEXT_HISTORY) {
+    state.history = state.history.slice(-MAX_TEXT_HISTORY);
+  }
+
+  saveHistoryToSession();
+  renderHistory();
+}
+
+function pruneAudioBuffers() {
+  while (state.audioBuffers.size > MAX_AUDIO_HISTORY) {
+    const oldestKey = state.audioBuffers.keys().next().value;
+    state.audioBuffers.delete(oldestKey);
+  }
+}
+
+function handleLiveStateChange(nextState) {
+  if (nextState === 'connecting') {
+    setStatus('connecting');
+  } else if (nextState === 'ready') {
+    state.reconnectAttempts = 0;
+    if (state.pttSide) {
+      setStatus('recording');
+    } else if (state.autoMode) {
+      setStatus('listening');
+    } else {
+      setStatus('ready');
+    }
+  } else if (nextState === 'idle') {
+    if (!state.pttSide && !state.autoMode && !audio.isPlaying) {
+      setStatus('idle');
+    }
+  } else if (nextState === 'error') {
+    setStatus('error');
+  }
+}
+
+function handleLiveClose(info) {
+  // クォータ上限到達時は自動リトライを即時停止（F-11）
+  if (info.kind === 'quota') {
+    disableAutoMode({ disconnect: false });
+    setStatus('quota');
+    el.badgeLeft.textContent = info.partnerMessage || 'API limit reached';
+    showAlert(info.message);
+    return;
+  }
+
+  // 認証エラーや双方向setup拒否時は自動リトライしない
+  if (info.kind === 'auth' || info.kind === 'setup_rejected') {
+    disableAutoMode({ disconnect: false });
+    setStatus('error');
+    showAlert(info.message);
+    return;
+  }
+
+  // ネットワーク断など予期せぬ切断：自動モードONなら指数バックオフで再接続
+  if (state.autoMode && navigator.onLine) {
+    if (state.reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+      const delayMs = 1000 * Math.pow(2, state.reconnectAttempts);
+      state.reconnectAttempts += 1;
+      setStatus('reconnecting');
+      state.reconnectTimerId = setTimeout(() => {
+        state.reconnectTimerId = null;
+        if (state.autoMode && navigator.onLine) {
+          startAutoSession().catch((err) => showAlert(err.message));
+        }
+      }, delayMs);
+      return;
+    }
+
+    disableAutoMode({ disconnect: false });
+    setStatus('error');
+    showAlert('通信が不安定なため再接続に失敗しました。もう一度お試しください。');
+    return;
+  }
+
+  setStatus(navigator.onLine ? 'idle' : 'offline');
+}
+
+// ============================================================================
+// アイドル自動休止（無料枠・バッテリー節約：60秒無操作で切断）
+// ============================================================================
+function resetIdleTimer() {
+  clearIdleTimer();
+  state.idleTimerId = setTimeout(() => {
+    state.idleTimerId = null;
+    if (state.pttSide || audio.isPlaying) {
+      resetIdleTimer();
+      return;
+    }
+    if (state.autoMode) {
+      disableAutoMode({ disconnect: true });
+      showAlert('60秒間発話がなかったため、無料枠節約のため自動待機を休止しました。');
+    } else if (liveClient.connected) {
+      liveClient.disconnect();
+      audio.releaseMicrophone();
+    }
+  }, IDLE_TIMEOUT_MS);
+}
+
+function clearIdleTimer() {
+  if (state.idleTimerId) {
+    clearTimeout(state.idleTimerId);
+    state.idleTimerId = null;
+  }
+}
+
+function cancelReconnectTimer() {
+  if (state.reconnectTimerId) {
+    clearTimeout(state.reconnectTimerId);
+    state.reconnectTimerId = null;
+  }
+}
+
+// ============================================================================
+// 画面描画（XSS対策のため textContent のみ使用、innerHTML 不使用）
+// ============================================================================
+function renderHistory() {
+  const items = [...state.history];
+  if (state.currentTurn) {
+    items.push({
+      ...state.currentTurn,
+      isStreaming: true,
+      hasAudio: state.currentTurn.audioChunks.length > 0,
+    });
+  }
+
+  renderPaneHistory(el.historyLeft, el.emptyLeft, items, 'left');
+  renderPaneHistory(el.historyRight, el.emptyRight, items, 'right');
+}
+
+function renderPaneHistory(containerEl, emptyEl, items, paneSide) {
+  containerEl.textContent = '';
+
+  if (items.length === 0) {
+    containerEl.appendChild(emptyEl);
+    return;
+  }
+
+  const lastIndex = items.length - 1;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const isLatest = i === lastIndex;
+    const isIncoming = item.speaker !== paneSide;
+
+    const card = document.createElement('article');
+    card.className = 'turn-card';
+    if (isIncoming) {
+      card.classList.add(paneSide === 'left' ? 'is-incoming-left' : 'is-incoming-right');
+    }
+    if (isLatest) card.classList.add('is-latest');
+    if (item.isStreaming) card.classList.add('is-streaming');
+
+    // メタ行（話者方向ラベル＋時刻＋再再生ボタン）
+    const meta = document.createElement('div');
+    meta.className = 'turn-meta';
+
+    const dirSpan = document.createElement('span');
+    const srcName = findLanguage(item.sourceLang).nativeName;
+    const dstName = findLanguage(item.targetLang).nativeName;
+    const timeStr = formatTime(item.timestamp);
+    dirSpan.textContent = `${srcName} → ${dstName}  ${timeStr}`;
+    meta.appendChild(dirSpan);
+
+    const replayBtn = document.createElement('button');
+    replayBtn.type = 'button';
+    replayBtn.className = 'replay-btn';
+    replayBtn.textContent = '🔊';
+    replayBtn.title = '翻訳音声をもう一度再生';
+    replayBtn.setAttribute('aria-label', '翻訳音声をもう一度再生');
+
+    const pcm = state.audioBuffers.get(item.id);
+    if (!pcm) {
+      replayBtn.disabled = true;
+    } else {
+      replayBtn.addEventListener('click', () => {
+        audio.replayPcm24k(pcm).catch((err) => showAlert(err.message));
+      });
+    }
+    meta.appendChild(replayBtn);
+    card.appendChild(meta);
+
+    // 訳文（大きく表示）
+    const translatedP = document.createElement('p');
+    translatedP.className = 'turn-translated';
+    translatedP.textContent = item.targetText || (item.isStreaming ? '…' : '（音声のみ）');
+    card.appendChild(translatedP);
+
+    // 原文（小さく表示）
+    if (item.sourceText) {
+      const originalP = document.createElement('p');
+      originalP.className = 'turn-original';
+      originalP.textContent = item.sourceText;
+      card.appendChild(originalP);
+    }
+
+    containerEl.appendChild(card);
+  }
+
+  // 最新発話へ自動スクロール
+  containerEl.scrollTop = containerEl.scrollHeight;
+}
+
+function formatTime(ts) {
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+function setStatus(next) {
+  state.status = next;
+  el.statusDot.dataset.state = next;
+  el.statusLabel.textContent = STATUS_LABELS[next] || next;
+  if (next !== 'quota') {
+    el.badgeLeft.textContent = '';
+  }
+}
+
+function updateMicMeter(percent) {
+  const isPortraitCompact = window.matchMedia('(orientation: portrait) and (max-width: 600px)').matches;
+  if (isPortraitCompact) {
+    el.micMeterFill.style.width = `${percent}%`;
+    el.micMeterFill.style.height = '100%';
+  } else {
+    el.micMeterFill.style.height = `${percent}%`;
+    el.micMeterFill.style.width = '100%';
+  }
+}
+
+function showAlert(message) {
+  el.alertText.textContent = message;
+  el.alertBanner.hidden = false;
+}
+
+function hideAlert() {
+  el.alertBanner.hidden = true;
+  el.alertText.textContent = '';
+}
+
+function checkOrientationBanner() {
+  const isPortrait = window.innerHeight > window.innerWidth && window.innerWidth <= 600;
+  el.portraitBanner.hidden = !isPortrait;
+}
+
+// ============================================================================
+// 履歴のセッション保存・消去
+// ============================================================================
+function saveHistoryToSession() {
+  try {
+    const serializable = state.history.map((h) => ({
+      id: h.id,
+      speaker: h.speaker,
+      sourceLang: h.sourceLang,
+      targetLang: h.targetLang,
+      sourceText: h.sourceText,
+      targetText: h.targetText,
+      timestamp: h.timestamp,
+    }));
+    sessionStorage.setItem(STORAGE_KEYS.history, JSON.stringify(serializable));
+  } catch (_err) {
+    // ストレージ容量超過時は無視
+  }
+}
+
+function loadSavedHistory() {
+  try {
+    const raw = sessionStorage.getItem(STORAGE_KEYS.history);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      state.history = parsed.slice(-MAX_TEXT_HISTORY);
+    }
+  } catch (_err) {
+    state.history = [];
+  }
+}
+
+function clearHistory() {
+  state.history = [];
+  state.currentTurn = null;
+  state.audioBuffers.clear();
+  sessionStorage.removeItem(STORAGE_KEYS.history);
+  renderHistory();
+}
+
+// ============================================================================
+// 設定・APIキーモーダル（localStorage にのみ保存）
+// ============================================================================
+function openSettingsModal() {
+  syncSettingsForm();
+  el.keyTestStatus.textContent = '';
+  el.keyTestStatus.className = 'test-status';
+  el.settingsModal.hidden = false;
+}
+
+function closeSettingsModal() {
+  el.settingsModal.hidden = true;
+  el.apiKeyInput.type = 'password';
+  el.toggleKeyVisBtn.textContent = '表示';
+}
+
+function ensureApiKeyReady() {
+  if (!state.apiKey) {
+    openSettingsModal();
+    setKeyStatus('先に Gemini API キーを入力して保存してください。', 'err');
+    return false;
+  }
+  return true;
+}
+
+function saveApiKeyFromModal() {
+  const key = el.apiKeyInput.value.trim();
+  if (!key) {
+    setKeyStatus('APIキーを入力してください。', 'err');
+    return;
+  }
+  if (!el.privacyAckCheckbox.checked) {
+    setKeyStatus('無料枠のプライバシー注意事項にチェックを入れてください。', 'err');
+    return;
+  }
+
+  state.apiKey = key;
+  state.privacyAck = true;
+  localStorage.setItem(STORAGE_KEYS.apiKey, key);
+  localStorage.setItem(STORAGE_KEYS.privacyAck, '1');
+  setKeyStatus('APIキーをこの端末（localStorage）に保存しました。', 'ok');
+  hideAlert();
+
+  setTimeout(() => {
+    closeSettingsModal();
+  }, 500);
+}
+
+async function testApiKeyFromModal() {
+  const key = el.apiKeyInput.value.trim();
+  if (!key) {
+    setKeyStatus('テストするAPIキーを入力してください。', 'err');
+    return;
+  }
+  el.testKeyBtn.disabled = true;
+  setKeyStatus('接続テスト中…', '');
+
+  const result = await GeminiLiveClient.testConnection(key, state.leftLang);
+  el.testKeyBtn.disabled = false;
+  setKeyStatus(result.message, result.ok ? 'ok' : 'err');
+}
+
+function deleteApiKeyFromModal() {
+  state.apiKey = '';
+  state.privacyAck = false;
+  localStorage.removeItem(STORAGE_KEYS.apiKey);
+  localStorage.removeItem(STORAGE_KEYS.privacyAck);
+  el.apiKeyInput.value = '';
+  el.privacyAckCheckbox.checked = false;
+  disableAutoMode({ disconnect: true });
+  setKeyStatus('APIキーをこの端末から削除しました。', 'ok');
+}
+
+function setKeyStatus(text, kind) {
+  el.keyTestStatus.textContent = text;
+  el.keyTestStatus.className = `test-status${kind ? ` ${kind}` : ''}`;
+}
+
+// ============================================================================
+// Screen Wake Lock（会話中の画面自動消灯を防止・非対応ブラウザは透過無視）
+// ============================================================================
+async function requestWakeLock() {
+  if (!('wakeLock' in navigator) || state.wakeLock) return;
+  try {
+    state.wakeLock = await navigator.wakeLock.request('screen');
+    state.wakeLock.addEventListener('release', () => {
+      state.wakeLock = null;
+    });
+  } catch (_err) {
+    // 省電力モード等で拒否された場合は無視
+  }
+}
+
+async function releaseWakeLock() {
+  if (!state.wakeLock) return;
+  try {
+    await state.wakeLock.release();
+  } catch (_err) {
+    // ignore
+  }
+  state.wakeLock = null;
+}
+
+// 起動
+init();
