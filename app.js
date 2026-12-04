@@ -290,6 +290,7 @@ function syncSettingsForm() {
 function primeAudioOnce() {
   // 最初のタップでマイク初期化と再生許可取りを済ませ、
   // 最初のボタン押下が初期化で消費されないようにする
+  primeSpeechPlayer();
   audio.startCapture().catch(() => {
     // 許可が得られない場合は何もしない（実際に使う時に改めてエラー表示される）
   });
@@ -886,6 +887,7 @@ function primeSpeechPlayer() {
     }
     speechObjectUrl = URL.createObjectURL(silentBlob);
     speechPlayer.src = speechObjectUrl;
+    logDebug('再生要素 プライム実行');
     speechPlayer.play().catch(() => {});
   } catch (_err) {
     // ignore
