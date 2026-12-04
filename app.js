@@ -8,15 +8,15 @@
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204f';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204g';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
   guessLanguageSide,
-} from './languages.js?v=20261204f';
-import { GeminiLiveClient } from './live-client.js?v=20261204f';
+} from './languages.js?v=20261204g';
+import { GeminiLiveClient } from './live-client.js?v=20261204g';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -199,7 +199,7 @@ function init() {
   syncSettingsForm();
   bindEvents();
   checkOrientationBanner();
-  logDebug('アプリ起動 v20261204f');
+  logDebug('アプリ起動 v20261204g');
 
   // マイク許可が既に下りている端末では、開いた時点で初期化を済ませておく
   // （初回の録音が初期化待ちで消えるのを防ぐ）
@@ -1014,8 +1014,16 @@ async function processTurn(turn) {
       turn.audioChunks.push(pcm);
       if (state.autoplay) {
         setStatus('playing');
-        await playSpeechPcm(pcm).catch(() => {
-          // 自動再生がブロックされても訳文は表示できている（🔊で手動再生できる）
+        // 再生前にマイクを解放し、iOS のオーディオセッションを
+        // 録音モードからスピーカー再生モードへ戻す（声が受話口に回るのを防ぐ）
+        audio.stopCapture();
+        state.captureReady = false;
+        logDebug('マイク解放（再生のため）');
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        await playSpeechPcm(pcm).catch(async () => {
+          // 一度拒否されても、セッション切替後に再試行すると通ることがある
+          await new Promise((resolve) => setTimeout(resolve, 350));
+          await playSpeechPcm(pcm).catch(() => {});
         });
       }
     } catch (ttsErr) {
@@ -1023,6 +1031,8 @@ async function processTurn(turn) {
       console.warn('[TTS] Gemini読み上げに失敗、端末TTSへ:', ttsErr);
       if (state.autoplay) {
         setStatus('playing');
+        audio.stopCapture();
+        state.captureReady = false;
         await speakWithDeviceTts(translated, turn.targetLang);
       }
     }
@@ -1739,6 +1749,9 @@ function renderChatHistory(items) {
       replayBtn.disabled = true;
     } else {
       replayBtn.addEventListener('click', () => {
+        // 再生前にマイクを解放してスピーカー再生に切り替える
+        audio.stopCapture();
+        state.captureReady = false;
         playSpeechPcm(pcm).catch(() => {
           showAlert('音声を再生できませんでした。');
         });
