@@ -40,6 +40,7 @@
         <label class="sr-only" for="lang-right">自分側の言語</label>
         <select id="lang-right" class="lang-select" aria-label="自分側の言語"></select>
         <div class="owner-actions">
+          <button id="debug-btn" class="icon-btn" type="button" title="動作ログ表示" aria-label="動作ログ表示">🐛</button>
           <button id="clear-history-btn" class="icon-btn" type="button" title="会話履歴を消去" aria-label="会話履歴を消去">🗑</button>
           <button id="settings-btn" class="icon-btn" type="button" title="設定・APIキー" aria-label="設定・APIキー">⚙</button>
         </div>
@@ -75,6 +76,8 @@
         <span class="ptt-sub" id="ptt-right-sub">押している間だけ録音</span>
       </button>
     </footer>
+
+    <pre id="debug-log" class="debug-log" hidden></pre>
   </main>
 
   <!-- 設定・APIキーモーダル（自分側の⚙ボタンからのみ開く） -->
@@ -136,6 +139,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js"></script>
+  <script type="module" src="./app.js?v=20261204d"></script>
 </body>
 </html>
