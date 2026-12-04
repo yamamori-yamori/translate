@@ -876,3 +876,33 @@ body {
   word-break: break-all;
   flex-shrink: 0;
 }
+
+.app-grid.chat-layout {
+  position: relative;
+}
+
+.wait-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 110px;
+  transform: translateX(-50%);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--warning);
+  border-radius: 12px;
+  padding: 10px 18px;
+  font-size: 16px;
+  font-weight: 700;
+  text-align: center;
+  line-height: 1.45;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  z-index: 30;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.wait-toast-sub {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
