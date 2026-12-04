@@ -359,6 +359,7 @@ function bindPttButton(buttonEl, side) {
 async function startPushToTalk(side) {
   if (!ensureApiKeyReady()) return;
 
+  stopSilenceTail();
   hideAlert();
   clearIdleTimer();
   cancelReconnectTimer();
@@ -441,8 +442,11 @@ function stopPushToTalk(side, { abort = false } = {}) {
     audio.stopCapture();
   }
 
-  // サーバーへ発話終了を通知して翻訳を確定させる
-  liveClient.sendAudioStreamEnd();
+  // 発話終了の合図は audioStreamEnd ではなく「無音フレームの継続送信」で行う。
+  // Live Translate は連続ストリーム前提で、無音を聞いて発話の区切りを判定する。
+  // audioStreamEnd を送ると翻訳の末尾が極端に遅れて届く（2026-12-04 プローブで実測:
+  // 無音継続では約1.3秒で完結、audioStreamEnd では12秒以上遅延）。
+  startSilenceTail();
   setStatus('translating');
   beginResponseWait();
   resetIdleTimer();
@@ -520,7 +524,7 @@ function disableAutoMode({ disconnect = false } = {}) {
 
   if (disconnect) {
     liveClient.disconnect();
-    audio.releaseMicrophone();
+    // マイクは解放しない（許可ダイアログの再表示を避けるため。idle側の注記参照）
   }
 }
 
@@ -586,7 +590,7 @@ function handleMicPcmChunk({ bytes, rms }) {
       liveClient.sendAudioPcm16(bytes);
       if (now - state.vadLastVoiceAt >= VAD_SILENCE_END_MS) {
         state.vadSpeaking = false;
-        liveClient.sendAudioStreamEnd();
+        startSilenceTail();
         setStatus('translating');
         beginResponseWait();
         resetIdleTimer();
@@ -745,6 +749,33 @@ function noteServerActivity() {
   state.lastServerActivityAt = Date.now();
 }
 
+// 発話終了後、ターンが確定するまで 100ms ごとに無音フレームを送り続ける。
+// モデル側の VAD が「発話が終わった」と判断するために必要（audioStreamEnd は使わない）。
+const SILENCE_FRAME_BYTES = new Uint8Array(3200); // 100ms @16kHz PCM16
+let silenceTailTimer = null;
+let silenceTailStartedAt = 0;
+
+function startSilenceTail() {
+  stopSilenceTail();
+  silenceTailStartedAt = Date.now();
+  silenceTailTimer = setInterval(() => {
+    if (!state.currentTurn || state.pttSide || Date.now() - silenceTailStartedAt > 20000) {
+      stopSilenceTail();
+      return;
+    }
+    if (liveClient.connected) {
+      liveClient.sendAudioPcm16(SILENCE_FRAME_BYTES);
+    }
+  }, 100);
+}
+
+function stopSilenceTail() {
+  if (silenceTailTimer) {
+    clearInterval(silenceTailTimer);
+    silenceTailTimer = null;
+  }
+}
+
 // 発話終了（ボタン離し / VAD無音確定）から応答待ちに入り、監視を開始する
 function beginResponseWait() {
   state.responseWaitSince = Date.now();
@@ -779,6 +810,7 @@ function beginResponseWait() {
 }
 
 function finalizeCurrentTurnIfNeeded() {
+  stopSilenceTail();
   const turn = state.currentTurn;
   if (!turn) return;
 
@@ -906,7 +938,8 @@ function resetIdleTimer() {
       showAlert('60秒間発話がなかったため、無料枠節約のため自動待機を休止しました。');
     } else if (liveClient.connected) {
       liveClient.disconnect();
-      audio.releaseMicrophone();
+      // マイクは解放しない。トラックを止めると次回に許可ダイアログが再表示される
+      // （2026-12-04 実機で確認）。休止で止めるのは API セッションだけにする。
     }
   }, IDLE_TIMEOUT_MS);
 }
