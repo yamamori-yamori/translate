@@ -8,15 +8,15 @@
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204r';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204s';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
   guessLanguageSide,
-} from './languages.js?v=20261204r';
-import { GeminiLiveClient } from './live-client.js?v=20261204r';
+} from './languages.js?v=20261204s';
+import { GeminiLiveClient } from './live-client.js?v=20261204s';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -201,9 +201,9 @@ function init() {
   bindEvents();
   checkOrientationBanner();
   if (el.debugRev) {
-    el.debugRev.textContent = 'rev 20261204r';
+    el.debugRev.textContent = 'rev 20261204s';
   }
-  logDebug('アプリ起動 v20261204r');
+  logDebug('アプリ起動 v20261204s');
   refreshDeviceVoices();
   try {
     if (window.speechSynthesis) {
@@ -303,15 +303,8 @@ function primeAudioOnce() {
   // 最初のタップでマイク初期化と再生許可取りを済ませ、
   // 最初のボタン押下が初期化で消費されないようにする
   primeSpeechPlayer();
-  // 端末TTSもジェスチャ内で一度温めておく（無音の発話）
-  try {
-    const warm = new SpeechSynthesisUtterance(' ');
-    warm.volume = 0;
-    window.speechSynthesis?.speak(warm);
-    logDebug('端末TTS プライム実行');
-  } catch (_e) {
-    // ignore
-  }
+  // 端末TTSの温め発話（空白・音量0）は、iOS ではキューを詰まらせる
+  // 疑いがあるため行わない（2026-12-04: 実機で発話が毎回開始しない問題の切り分け）。
   audio.startCapture().catch(() => {
     // 許可が得られない場合は何もしない（実際に使う時に改めてエラー表示される）
   });
