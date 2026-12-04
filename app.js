@@ -8,15 +8,15 @@
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204g';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204h';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
   guessLanguageSide,
-} from './languages.js?v=20261204g';
-import { GeminiLiveClient } from './live-client.js?v=20261204g';
+} from './languages.js?v=20261204h';
+import { GeminiLiveClient } from './live-client.js?v=20261204h';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -199,7 +199,7 @@ function init() {
   syncSettingsForm();
   bindEvents();
   checkOrientationBanner();
-  logDebug('アプリ起動 v20261204g');
+  logDebug('アプリ起動 v20261204h');
 
   // マイク許可が既に下りている端末では、開いた時点で初期化を済ませておく
   // （初回の録音が初期化待ちで消えるのを防ぐ）
@@ -832,7 +832,15 @@ function pcmToWavBlob(pcmBytes, sampleRate) {
   return new Blob([pcmToWavBytes(pcmBytes, sampleRate)], { type: 'audio/wav' });
 }
 
-speechPlayer.addEventListener('playing', () => logDebug('再生 開始'));
+speechPlayer.addEventListener('playing', () => {
+  logDebug('再生 開始');
+  setTimeout(() => {
+    logDebug(
+      `再生確認 t=${speechPlayer.currentTime.toFixed(2)} paused=${speechPlayer.paused} ` +
+        `vol=${speechPlayer.volume} muted=${speechPlayer.muted}`
+    );
+  }, 600);
+});
 speechPlayer.addEventListener('error', () =>
   logDebug(`再生 エラー: ${speechPlayer.error ? speechPlayer.error.message : '不明'}`)
 );
@@ -1014,9 +1022,9 @@ async function processTurn(turn) {
       turn.audioChunks.push(pcm);
       if (state.autoplay) {
         setStatus('playing');
-        // 再生前にマイクを解放し、iOS のオーディオセッションを
+        // 再生前にマイクと AudioContext を止め、iOS のオーディオセッションを
         // 録音モードからスピーカー再生モードへ戻す（声が受話口に回るのを防ぐ）
-        audio.stopCapture();
+        await audio.suspendForPlayback();
         state.captureReady = false;
         logDebug('マイク解放（再生のため）');
         await new Promise((resolve) => setTimeout(resolve, 200));
@@ -1031,7 +1039,7 @@ async function processTurn(turn) {
       console.warn('[TTS] Gemini読み上げに失敗、端末TTSへ:', ttsErr);
       if (state.autoplay) {
         setStatus('playing');
-        audio.stopCapture();
+        await audio.suspendForPlayback();
         state.captureReady = false;
         await speakWithDeviceTts(translated, turn.targetLang);
       }
@@ -1748,9 +1756,9 @@ function renderChatHistory(items) {
     if (!pcm) {
       replayBtn.disabled = true;
     } else {
-      replayBtn.addEventListener('click', () => {
-        // 再生前にマイクを解放してスピーカー再生に切り替える
-        audio.stopCapture();
+      replayBtn.addEventListener('click', async () => {
+        // 再生前にマイクと AudioContext を止めてスピーカー再生に切り替える
+        await audio.suspendForPlayback();
         state.captureReady = false;
         playSpeechPcm(pcm).catch(() => {
           showAlert('音声を再生できませんでした。');
