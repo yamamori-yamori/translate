@@ -243,7 +243,6 @@ function primeAudioOnce() {
   audio.startCapture().catch(() => {
     // 許可が得られない場合は何もしない（実際に使う時に改めてエラー表示される）
   });
-  primeSpeechPlayer();
 }
 
 function bindEvents() {
@@ -412,12 +411,24 @@ async function startPushToTalk(side) {
   };
   renderHistory();
 
-  primeSpeechPlayer();
-
   try {
     // マイク録音を開始（初期化済みなら即座に返る）。
     // 録音した音声はボタンを離した時点で Gemini に送って文字起こしする。
-    await audio.startCapture();
+    // 開始が固まったまま「接続中」で止まらないよう、5秒で見切って知らせる。
+    await Promise.race([
+      audio.startCapture(),
+      new Promise((_, reject) =>
+        setTimeout(
+          () =>
+            reject(
+              new Error(
+                'マイクの開始がタイムアウトしました。ページを再読み込みしてから試してください。'
+              )
+            ),
+          5000
+        )
+      ),
+    ]);
     setStatus('recording');
     requestWakeLock().catch(() => {});
   } catch (err) {
