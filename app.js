@@ -8,15 +8,15 @@
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204q';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204r';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
   guessLanguageSide,
-} from './languages.js?v=20261204q';
-import { GeminiLiveClient } from './live-client.js?v=20261204q';
+} from './languages.js?v=20261204r';
+import { GeminiLiveClient } from './live-client.js?v=20261204r';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -201,9 +201,9 @@ function init() {
   bindEvents();
   checkOrientationBanner();
   if (el.debugRev) {
-    el.debugRev.textContent = 'rev 20261204q';
+    el.debugRev.textContent = 'rev 20261204r';
   }
-  logDebug('アプリ起動 v20261204q');
+  logDebug('アプリ起動 v20261204r');
   refreshDeviceVoices();
   try {
     if (window.speechSynthesis) {
@@ -1267,9 +1267,10 @@ function findDeviceVoice(langCode) {
 }
 
 // 訳文が決まったターンに音声を付けて再生する（翻訳済みなら即ここから入れる）。
-// 本線は端末内蔵の声（生成待ちも429も無く即鳴る）。Gemini の自然な声は
-// 裏で取って吹き出しの 🔊 に差し替える。端末にその言語の声が無い場合だけ
-// Gemini の声を表で待つ（違う言語の発音で読まれるのを避けるため）。
+// 本線は Gemini の声。端末内蔵の声は iPad の Safari では発話が開始しない
+// 症状が実機で毎回出たため（2026-12-04 実測: 開始せず が全回）、
+// Gemini が 429 等で使えない時の予備に回す。
+// 429 の時は表で長く待たず、端末の声→裏で再取得して 🔊 に入れる。
 async function speakTurn(turn) {
   const translated = turn.targetText;
   try {
@@ -1281,33 +1282,27 @@ async function speakTurn(turn) {
       state.captureReady = false;
       logDebug('マイク解放（再生のため）');
 
-      const voicesLoaded = refreshDeviceVoices().length > 0;
-      const deviceVoice = findDeviceVoice(turn.targetLang);
-      let spoken = false;
-      if (deviceVoice || !voicesLoaded) {
-        spoken = await speakWithDeviceTts(translated, turn.targetLang);
-      } else {
-        logDebug(`端末音声なし (${turn.targetLang}) → Gemini音声で読み上げ`);
-      }
-      if (spoken) {
-        fetchGeminiVoiceInBackground(turn);
-      } else {
-        // 端末の声で読めなかった場合は Gemini の声を表で取得して鳴らす。
-        // 429 の時は表で長く待たず、裏の取得に回して今回は文字のみで終える。
-        try {
-          const pcm = await synthesizeSpeechWithGemini(translated, {
-            failFastOn429: true,
-          });
-          turn.audioChunks.push(pcm);
-          await playSpeechPcm(pcm).catch(async () => {
-            await new Promise((resolve) => setTimeout(resolve, 350));
-            await playSpeechPcm(pcm).catch(() => {});
-          });
-        } catch (_geminiErr) {
+      let played = false;
+      try {
+        const pcm = await synthesizeSpeechWithGemini(translated, {
+          failFastOn429: true,
+        });
+        turn.audioChunks.push(pcm);
+        await playSpeechPcm(pcm).catch(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 350));
+          await playSpeechPcm(pcm).catch(() => {});
+        });
+        played = true;
+      } catch (_geminiErr) {
+        // Gemini が使えない時は端末の声を試し、それもダメなら
+        // 裏で取り直して 🔊 に入れる（今回は文字のみ）
+        const spoken = await speakWithDeviceTts(translated, turn.targetLang);
+        if (!spoken) {
           logDebug('今回は文字のみ（Gemini音声は裏で取得して🔊に入れる）');
           fetchGeminiVoiceInBackground(turn);
         }
       }
+      void played;
     } else {
       fetchGeminiVoiceInBackground(turn);
     }
