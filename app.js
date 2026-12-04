@@ -238,11 +238,12 @@ function syncSettingsForm() {
 // 発話が入らないことがある（自動ボタンはタップ式なので先に押すと初期化が済む、
 // という実機での回避策があった）。どのボタンでも、最初のタップで初期化を済ませる。
 function primeAudioOnce() {
-  // マイクは端末の音声認識が使うため、ここでは再生用 AudioContext を起こすだけ。
-  // （以前の getUserMedia 先行起動は音声認識と競合するのでやめた）
-  audio.unlock().catch(() => {
-    // 失敗しても何もしない（実際に使う時に改めてエラー表示される）
+  // 最初のタップでマイク初期化と再生許可取りを済ませ、
+  // 最初のボタン押下が初期化で消費されないようにする
+  audio.startCapture().catch(() => {
+    // 許可が得られない場合は何もしない（実際に使う時に改めてエラー表示される）
   });
+  primeSpeechPlayer();
 }
 
 function bindEvents() {
@@ -404,6 +405,8 @@ async function startPushToTalk(side) {
     sourceText: '',
     targetText: '',
     audioChunks: [],
+    micChunks: [],
+    micBytes: 0,
     hasOutputTranscript: false,
     timestamp: Date.now(),
   };
@@ -411,16 +414,20 @@ async function startPushToTalk(side) {
 
   primeSpeechPlayer();
 
-  // 音声認識は「押した瞬間」のジェスチャの流れの中で同期的に開始する。
-  // await を挟んでから start() すると iOS がユーザー操作とみなさず、
-  // 許可ダイアログも出ないまま入力が始まらないことがある
-  // （反対側のボタンを押した時に初めて許可を聞かれる症状の原因）。
-  startRecognition(sourceLang);
-  audio.unlock().catch(() => {});
-  requestWakeLock().catch(() => {});
+  try {
+    // マイク録音を開始（初期化済みなら即座に返る）。
+    // 録音した音声はボタンを離した時点で Gemini に送って文字起こしする。
+    await audio.startCapture();
+    setStatus('recording');
+    requestWakeLock().catch(() => {});
+  } catch (err) {
+    stopPushToTalk(side, { abort: true });
+    setStatus('error');
+    showAlert(err.message || 'マイクの起動に失敗しました。');
+  }
 }
 
-async function stopPushToTalk(side, { abort = false } = {}) {
+function stopPushToTalk(side, { abort = false } = {}) {
   if (state.pttSide !== side) return;
   state.pttSide = null;
   updatePttUi(side, false);
@@ -429,7 +436,6 @@ async function stopPushToTalk(side, { abort = false } = {}) {
   const turn = state.currentTurn;
 
   if (abort) {
-    void stopRecognition();
     if (turn && state.currentTurn === turn) {
       state.currentTurn = null;
     }
@@ -437,19 +443,14 @@ async function stopPushToTalk(side, { abort = false } = {}) {
     return;
   }
 
-  // iOS では確定テキストが stop() の後に非同期で届く。認識の終了を待ってから
-  // 原文を読まないと、話したのに「入力なし」として捨てられてしまう。
-  await stopRecognition();
-
   if (!turn) {
     setStatus('ready');
     resetIdleTimer();
     return;
   }
 
-  turn.sourceText = (turn.sourceText || '').trim();
-  if (!turn.sourceText) {
-    // 何も聞き取れなかったターンは破棄
+  // 録音が短すぎる（≒無音の）ターンは破棄する
+  if (!turn.micChunks || turn.micBytes < 32000 * 0.4) {
     if (state.currentTurn === turn) {
       state.currentTurn = null;
     }
@@ -459,9 +460,81 @@ async function stopPushToTalk(side, { abort = false } = {}) {
     return;
   }
 
+  // キャプチャ自体は止めない（止めると iOS のオーディオセッションが切り替わり
+  // 再生や次の録音開始が不安定になるため、チャンクを捨てる方式で「止めた」扱いにする）
   setStatus('translating');
-  void processTurn(turn);
+  void processRecordedTurn(turn);
   resetIdleTimer();
+}
+
+// 録音済みターンの文字起こし→翻訳→読み上げ
+async function processRecordedTurn(turn) {
+  let transcript = '';
+  try {
+    const pcm = concatUint8Arrays(turn.micChunks);
+    turn.micChunks = [];
+    turn.micBytes = 0;
+    transcript = await transcribeAudioWithGemini(pcm, turn.sourceLang);
+  } catch (err) {
+    showAlert(err.message || '文字起こしに失敗しました。');
+    setStatus('error');
+    completeTurn(turn);
+    if (!state.pttSide) {
+      setStatus('ready');
+    }
+    return;
+  }
+
+  if (!transcript) {
+    // 聞き取れなかったターンは破棄
+    if (state.currentTurn === turn) {
+      state.currentTurn = null;
+    }
+    setStatus('ready');
+    renderHistory();
+    return;
+  }
+
+  turn.sourceText = transcript;
+  renderHistory();
+  await processTurn(turn);
+}
+
+// 録音音声（16kHz PCM）を Gemini で文字起こしする
+async function transcribeAudioWithGemini(pcmBytes, sourceLang) {
+  const srcName = findLanguage(sourceLang).nativeName;
+  const wavBytes = pcmToWavBytes(pcmBytes, 16000);
+  const data = await geminiGenerate('gemini-3.5-flash', {
+    contents: [
+      {
+        parts: [
+          {
+            text:
+              `Transcribe the spoken ${srcName} in this audio exactly as it was said. ` +
+              'Output only the transcription text. If there is no speech, output nothing.',
+          },
+          {
+            inlineData: {
+              mimeType: 'audio/wav',
+              data: bytesToBase64(wavBytes),
+            },
+          },
+        ],
+      },
+    ],
+    generationConfig: { temperature: 0 },
+  });
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  return parts.map((p) => p.text || '').join('').trim();
+}
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
 }
 
 // ============================================================================
@@ -635,7 +708,7 @@ function stopRecognition() {
 const speechPlayer = new Audio();
 let speechObjectUrl = null;
 
-function pcmToWavBlob(pcmBytes, sampleRate) {
+function pcmToWavBytes(pcmBytes, sampleRate) {
   const dataLength = pcmBytes.length - (pcmBytes.length % 2);
   const buffer = new ArrayBuffer(44 + dataLength);
   const view = new DataView(buffer);
@@ -658,7 +731,11 @@ function pcmToWavBlob(pcmBytes, sampleRate) {
   writeStr(36, 'data');
   view.setUint32(40, dataLength, true);
   new Uint8Array(buffer, 44).set(pcmBytes.subarray(0, dataLength));
-  return new Blob([buffer], { type: 'audio/wav' });
+  return new Uint8Array(buffer);
+}
+
+function pcmToWavBlob(pcmBytes, sampleRate) {
+  return new Blob([pcmToWavBytes(pcmBytes, sampleRate)], { type: 'audio/wav' });
 }
 
 function playSpeechPcm(pcmBytes, sampleRate = 24000) {
@@ -1003,7 +1080,17 @@ function handleMicPcmChunk({ bytes, rms }) {
   //   押下開始時に stopPlayback() 済み＋セッション張り替え済みなので、
   //   ここで送ってもエコーループにはならない。
   if (state.pttSide) {
-    liveClient.sendAudioPcm16(bytes);
+    // 押下中は録音チャンクをターンに溜める（離した時にまとめて文字起こしへ送る）
+    const turn = state.currentTurn;
+    if (turn) {
+      turn.micChunks.push(bytes);
+      turn.micBytes += bytes.length;
+      // 録音上限は約60秒（16kHz/16bit = 32KB/秒）。超えたら古い方から捨てる
+      while (turn.micBytes > 32000 * 60 && turn.micChunks.length > 1) {
+        turn.micBytes -= turn.micChunks[0].length;
+        turn.micChunks.shift();
+      }
+    }
     return;
   }
 
