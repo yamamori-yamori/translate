@@ -8,15 +8,15 @@
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204p';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204q';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
   guessLanguageSide,
-} from './languages.js?v=20261204p';
-import { GeminiLiveClient } from './live-client.js?v=20261204p';
+} from './languages.js?v=20261204q';
+import { GeminiLiveClient } from './live-client.js?v=20261204q';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -81,6 +81,7 @@ const el = {
 
   debugBtn: document.getElementById('debug-btn'),
   debugLog: document.getElementById('debug-log'),
+  debugRev: document.getElementById('debug-rev'),
   waitToast: document.getElementById('wait-toast'),
   clearHistoryBtn: document.getElementById('clear-history-btn'),
   settingsBtn: document.getElementById('settings-btn'),
@@ -199,7 +200,18 @@ function init() {
   syncSettingsForm();
   bindEvents();
   checkOrientationBanner();
-  logDebug('アプリ起動 v20261204p');
+  if (el.debugRev) {
+    el.debugRev.textContent = 'rev 20261204q';
+  }
+  logDebug('アプリ起動 v20261204q');
+  refreshDeviceVoices();
+  try {
+    if (window.speechSynthesis) {
+      window.speechSynthesis.onvoiceschanged = refreshDeviceVoices;
+    }
+  } catch (_e) {
+    // ignore
+  }
 
   // マイク許可が既に下りている端末では、開いた時点で初期化を済ませておく
   // （初回の録音が初期化待ちで消えるのを防ぐ）
@@ -335,6 +347,9 @@ function bindEvents() {
   // 履歴消去・設定モーダル（自分側のみ）
   el.debugBtn.addEventListener('click', () => {
     el.debugLog.hidden = !el.debugLog.hidden;
+    if (el.debugRev) {
+      el.debugRev.hidden = el.debugLog.hidden;
+    }
   });
 
   el.clearHistoryBtn.addEventListener('click', () => {
@@ -1217,16 +1232,30 @@ async function processTurn(turn) {
   await speakTurn(turn);
 }
 
+// 端末内蔵の声リストは iOS では getVoices() が空で返ることがあるため、
+// 取れた時にキャッシュし、voiceschanged でも更新する。
+let cachedDeviceVoices = [];
+function refreshDeviceVoices() {
+  try {
+    const voices = window.speechSynthesis?.getVoices();
+    if (voices && voices.length) {
+      cachedDeviceVoices = voices;
+    }
+  } catch (_e) {
+    // ignore
+  }
+  return cachedDeviceVoices;
+}
+
 // 端末内蔵の声から、対象言語のものを探す
 function findDeviceVoice(langCode) {
   try {
-    const synth = window.speechSynthesis;
-    if (!synth) {
+    if (!window.speechSynthesis) {
       return null;
     }
     const want = speechLangCode(langCode).toLowerCase();
     const prefix = want.split('-')[0];
-    const voices = synth.getVoices() || [];
+    const voices = refreshDeviceVoices();
     return (
       voices.find((v) => v.lang && v.lang.toLowerCase() === want) ||
       voices.find((v) => v.lang && v.lang.toLowerCase().startsWith(prefix)) ||
@@ -1252,8 +1281,7 @@ async function speakTurn(turn) {
       state.captureReady = false;
       logDebug('マイク解放（再生のため）');
 
-      const voicesLoaded =
-        (window.speechSynthesis?.getVoices() || []).length > 0;
+      const voicesLoaded = refreshDeviceVoices().length > 0;
       const deviceVoice = findDeviceVoice(turn.targetLang);
       let spoken = false;
       if (deviceVoice || !voicesLoaded) {
