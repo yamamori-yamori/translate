@@ -8,15 +8,15 @@
  * - APIキーは localStorage にのみ保存、XSS対策のため innerHTML 不使用
  */
 
-import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204t';
+import { AudioEngine, concatUint8Arrays } from './audio.js?v=20261204u';
 import {
   ALL_LANGUAGES,
   PINNED_LANGUAGES,
   findLanguage,
   getPttLabel,
   guessLanguageSide,
-} from './languages.js?v=20261204t';
-import { GeminiLiveClient } from './live-client.js?v=20261204t';
+} from './languages.js?v=20261204u';
+import { GeminiLiveClient } from './live-client.js?v=20261204u';
 
 // ストレージキー
 const STORAGE_KEYS = {
@@ -201,9 +201,9 @@ function init() {
   bindEvents();
   checkOrientationBanner();
   if (el.debugRev) {
-    el.debugRev.textContent = 'rev 20261204t';
+    el.debugRev.textContent = 'rev 20261204u';
   }
-  logDebug('アプリ起動 v20261204t');
+  logDebug('アプリ起動 v20261204u');
   refreshDeviceVoices();
   try {
     if (window.speechSynthesis) {
@@ -1292,6 +1292,7 @@ async function speakTurn(turn) {
       try {
         const pcm = await synthesizeSpeechWithGemini(translated, {
           failFastOn429: true,
+          attemptsPerModel: 3,
         });
         turn.audioChunks.push(pcm);
         await playSpeechPcm(pcm).catch(async () => {
