@@ -125,8 +125,3 @@ cloudflared tunnel --url http://localhost:8080
    - `gemini-4-live-translate` の無料枠提供有無およびレート制限・日次上限（1日30分相当の会話が収まるか）は未実測です。
 6. **iOS Safari / Android Chrome 実機でのオーディオ挙動**
    - `AudioWorklet` の動作、マイク取得時のスピーカー音量低下（通話ルート化）、再生中マイクミュート＋350ms残響ガードによるエコー防止効果、および横画面表示でのノッチ/セーフエリア収まり具合は実機での確認が必要です。
-
-
-## 切り分け用テストページ
-
-- speech-test.html: 端末読み上げ（speechSynthesis）だけを試すページ。マイクもプライムも使わない。
